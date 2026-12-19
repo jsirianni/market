@@ -1,0 +1,29 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - noctx
+    - gosec
+    - govet
+    - revive
+    - unconvert
+    - misspell
+    - tparallel
+    - thelper
+    - nilnesserr
+    - nilerr
+    - durationcheck
+    - errorlint
+    - bodyclose
+    - unused
+    - ineffassign
+    - errcheck
+    - staticcheck
+  settings:
+    staticcheck:
+      checks: ["SA*"]
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

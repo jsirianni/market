@@ -1,0 +1,168 @@
+package normalize
+
+import (
+	"slices"
+
+	"github.com/jsirianni/market/internal/domain"
+)
+
+func (idx *index) populate(s *domain.Stock) {
+	c := idx.calendar()
+	annual := c.annual(s.End)
+	t := c.trailing(s.End, annual)
+	idx.capital(s, at(s.End), "")
+	if t.opening != "" {
+		idx.capital(s, at(t.opening), "open_")
+	} else {
+		idx.notes["No comparable trailing year"] = true
+	}
+	for key, tag := range map[string]string{
+		"assets": "Assets", "liabilities": "Liabilities", "ca": "AssetsCurrent", "cl": "LiabilitiesCurrent",
+	} {
+		idx.put(s, key, idx.nonnegative(idx.get(at(s.End), tag), key))
+	}
+	ints := idx.reconcile(at(s.End), "IntangibleAssetsNetIncludingGoodwill", "Goodwill", "IntangibleAssetsNetExcludingGoodwill")
+	idx.put(s, "intangibles", ints)
+	for key, tag := range map[string]string{
+		"cfo": "NetCashProvidedByUsedInOperatingActivities", "capex": "PaymentsToAcquirePropertyPlantAndEquipment",
+		"profit": "ProfitLoss", "tax": "IncomeTaxExpenseBenefit", "operating": "OperatingIncomeLoss",
+		"interest": "InterestExpense", "da": "DepreciationDepletionAndAmortization",
+	} {
+		v := idx.flow(t, tag)
+		if key == "interest" || key == "da" || key == "capex" {
+			v = idx.nonnegative(v, key)
+			// A negative component can turn into a positive trailing value
+			// when subtracted as prior YTD. Reject the source sign as well.
+			for _, src := range v.src {
+				if decimal(src.Value).Sign() < 0 {
+					idx.notes["Invalid negative component in "+key] = true
+					v = value{}
+					break
+				}
+			}
+		}
+		idx.put(s, key, v)
+	}
+	if s.Inputs["da"] != "" {
+		idx.notes["DD&A proxy includes any depletion"] = true
+	}
+	e := idx.flow(t, "NetIncomeLossAvailableToCommonStockholdersBasic")
+	if e.n == nil && !idx.hasConflict("NetIncomeLossAvailableToCommonStockholdersBasic", t.opening) {
+		parent := idx.flow(t, "NetIncomeLoss")
+		adjustment := idx.flow(t, "PreferredStockDividendsAndOtherAdjustments")
+		if adjustment.n != nil {
+			e = parent.minus(adjustment)
+		} else if s.Inputs["preferred"] == "0" && s.Inputs["open_preferred"] == "0" &&
+			!idx.hasConflict("PreferredStockDividendsAndOtherAdjustments", t.opening) {
+			e = parent
+			e.src = slices.Concat(e.src, s.Sources["preferred"], s.Sources["open_preferred"])
+		}
+	}
+	idx.put(s, "earnings", e)
+	if annual.end != "" && days(annual.end, s.End) <= 280 {
+		idx.history(s, annual, "_0")
+		prior := c.annual(before(annual.start))
+		if prior.end == before(annual.start) {
+			idx.history(s, prior, "_1")
+			idx.put(s, "assets_2", idx.nonnegative(idx.get(at(before(prior.start)), "Assets"), "assets"))
+		}
+	}
+}
+
+func (idx *index) hasConflict(tag, since string) bool {
+	for p, entries := range idx.rows {
+		if p.end > since && entries[tag].conflict {
+			return true
+		}
+	}
+	return false
+}
+
+func (idx *index) nonnegative(v value, label string) value {
+	if v.n != nil && v.n.Sign() < 0 {
+		idx.notes["Invalid negative "+label] = true
+		return value{}
+	}
+	return v
+}
+
+// reconcile accepts a reported total or both disjoint components, never their sum.
+func (idx *index) reconcile(p period, total, first, second string) value {
+	direct := idx.get(p, total)
+	parts := idx.nonnegative(idx.get(p, first), first).plus(idx.nonnegative(idx.get(p, second), second))
+	if direct.n == nil {
+		if idx.rows[p][total].conflict {
+			return value{}
+		}
+		return parts
+	}
+	if parts.n != nil && direct.n.Cmp(parts.n) != 0 {
+		idx.notes["Inconsistent total for "+total+" on "+p.end] = true
+		return value{}
+	}
+	return idx.nonnegative(direct, total)
+}
+
+func (idx *index) longDebt(p period) value {
+	return idx.reconcile(p, "LongTermDebt", "LongTermDebtCurrent", "LongTermDebtNoncurrent")
+}
+
+func (idx *index) capital(s *domain.Stock, p period, prefix string) {
+	debt := idx.nonnegative(idx.get(p, "ShortTermBorrowings"), "short-term debt").plus(idx.longDebt(p))
+	idx.put(s, prefix+"debt", debt)
+	idx.put(s, prefix+"cash", idx.nonnegative(idx.get(p, "CashAndCashEquivalentsAtCarryingValue"), "cash"))
+
+	parent := idx.get(p, "StockholdersEquity")
+	minority := idx.get(p, "MinorityInterest")
+	total := idx.get(p, "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest")
+	residual := idx.get(p, "Assets").minus(idx.get(p, "Liabilities")).minus(parent)
+	if minority.n == nil && !idx.rows[p]["MinorityInterest"].conflict {
+		if total.n != nil {
+			minority = total.minus(parent)
+		} else if residual.n != nil && residual.n.Sign() == 0 {
+			minority = residual
+		}
+	}
+	if residual.n != nil && minority.n != nil && residual.n.Cmp(minority.n) != 0 {
+		idx.notes["Unreconciled senior claims on "+p.end] = true
+		return
+	}
+	idx.put(s, prefix+"minority", minority)
+	// Par value and per-share preferences cannot establish a total claim.
+	pref := idx.get(p, "PreferredStockSharesOutstanding", "PreferredStockSharesIssued")
+	temp := idx.get(p, "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests")
+	if pref.n == nil || pref.n.Sign() != 0 || temp.n != nil && temp.n.Sign() != 0 {
+		idx.notes["Unverified preferred or temporary equity on "+p.end] = true
+		return
+	}
+	idx.put(s, prefix+"preferred", pref)
+	parent.src = slices.Concat(parent.src, pref.src)
+	idx.put(s, prefix+"book", parent)
+}
+
+func (idx *index) history(s *domain.Stock, fy period, suffix string) {
+	end := at(fy.end)
+	for key, tag := range map[string]string{"assets": "Assets", "ca": "AssetsCurrent", "cl": "LiabilitiesCurrent"} {
+		idx.put(s, key+suffix, idx.nonnegative(idx.get(end, tag), key))
+	}
+	idx.put(s, "ltdebt"+suffix, idx.longDebt(end))
+	idx.put(s, "profit"+suffix, idx.get(fy, "ProfitLoss"))
+	idx.put(s, "cfo"+suffix, idx.get(fy, "NetCashProvidedByUsedInOperatingActivities"))
+	revenue := idx.get(fy, "RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet")
+	idx.put(s, "revenue"+suffix, revenue)
+	gross := idx.get(fy, "GrossProfit")
+	if gross.n == nil && !idx.rows[fy]["GrossProfit"].conflict {
+		gross = revenue.minus(idx.get(fy, "CostOfRevenue"))
+	}
+	idx.put(s, "gross"+suffix, gross)
+	issuance := idx.get(fy, "ProceedsFromIssuanceOfCommonStock")
+	if issuance.n != nil && issuance.n.Sign() == 0 {
+		issued := idx.get(fy, "StockIssuedDuringPeriodSharesNewIssues")
+		if issued.n == nil || issued.n.Sign() != 0 {
+			idx.notes["Zero issuance unconfirmed for "+fy.end] = true
+			return
+		}
+		issuance.src = slices.Concat(issuance.src, issued.src)
+	}
+	idx.put(s, "issuance"+suffix, idx.nonnegative(issuance, "issuance"))
+}

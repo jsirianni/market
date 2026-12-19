@@ -1,0 +1,26 @@
+version: 2
+project_name: market
+dist: dist/release
+
+builds:
+  - main: ./cmd/market
+    binary: market
+    env: [CGO_ENABLED=0]
+    goos: [linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: [-s -w]
+    hooks:
+      post: 'bash scripts/check-go-version.sh "{{ .Path }}"'
+
+archives:
+  - formats: [tar.gz]
+    name_template: "market_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files: [README.md, CONFIGURATION.md, DATA.md, METHODOLOGY.md, PROVIDERS.md, TESTING.md]
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+release:
+  disable: true

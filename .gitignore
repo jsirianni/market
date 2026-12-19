@@ -1,0 +1,16 @@
+/dist/
+/.market/
+/.gocache/
+*.out
+*.exe
+*.test
+*.prof
+.env*
+/market
+/config.json
+/cache/
+*.zip
+*.log
+/race.xml
+*.tmp
+*.part

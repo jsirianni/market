@@ -1,0 +1,160 @@
+package screen
+
+import (
+	"github.com/jsirianni/market/internal/config"
+	"github.com/jsirianni/market/internal/demo"
+	"github.com/jsirianni/market/internal/metrics"
+	"math/big"
+	"testing"
+)
+
+func policy(t *testing.T, opts map[string]string) config.Policy {
+	t.Helper()
+	p, e := config.Resolve(nil, opts)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return p
+}
+func TestDecisions(t *testing.T) {
+	p := policy(t, nil)
+	a := policy(t, map[string]string{"strategy": "assets"})
+	for _, tc := range []struct {
+		key, value, earn, asset string
+		quality                 int
+	}{
+		{"", "", "matched", "matched", 4},
+		{"earnings", "0", Rejected, Match, 4}, {"earnings", "-1", Rejected, Match, 4}, {"earnings", "", Insufficient, Match, 4},
+		{"book", "0", Rejected, Rejected, 2}, {"book", "-1", Rejected, Rejected, 2}, {"book", "", Insufficient, Insufficient, 2},
+		{"capex", "8000000", Match, Match, 4}, {"capex", "8000000.01", Rejected, Match, 4}, {"capex", "", Insufficient, Match, 4},
+		{"debt", "130000000", Match, Match, 2}, {"debt", "130000001", Rejected, Rejected, 2}, {"debt", "", Insufficient, Insufficient, 2},
+		{"current", "", Match, Match, 4}, {"ca", "75000000", Match, Match, 3}, {"ca", "74999999", Match, Rejected, 3},
+		{"ca", "", Match, Insufficient, 3}, {"intangibles", "5000001", Match, Rejected, 4}, {"intangibles", "", Match, Insufficient, 4},
+		{"interest", "", Match, Match, 3}, {"shares", "", Insufficient, Insufficient, 4},
+	} {
+		s := demo.Stocks()[0]
+		if tc.key != "" {
+			s.Inputs[tc.key] = tc.value
+		}
+		re, ra := Evaluate(s, p), Evaluate(s, a)
+		if re.Status != tc.earn || ra.Status != tc.asset || re.Quality != tc.quality {
+			t.Errorf("%s=%s got %s %s %d", tc.key, tc.value, re.Status, ra.Status, re.Quality)
+		}
+	}
+	for _, tc := range []struct {
+		opt    map[string]string
+		i      int
+		expect string
+	}{
+		{map[string]string{"max_pe": "16"}, 1, Match},
+		{map[string]string{"max_pe": "15.999999999999"}, 1, Rejected},
+		{map[string]string{"max_pe": "off"}, 1, Match},
+		{map[string]string{"min_fcf_yield": "off"}, 2, Match},
+		{map[string]string{"strategy": "assets", "max_price_tangible_book": "off"}, 0, Rejected},
+		{map[string]string{"strategy": "assets", "max_price_ncav": "off"}, 0, Match},
+	} {
+		if got := Evaluate(demo.Stocks()[tc.i], policy(t, tc.opt)).Status; got != tc.expect {
+			t.Error(tc, got)
+		}
+	}
+	s := demo.Stocks()[0]
+	s.Inputs["debt"] = "0"
+	s.Inputs["interest"] = "0"
+	if Evaluate(s, p).Metrics["interest_coverage"].State != Pass {
+		t.Fatal("debt free")
+	}
+	s.Inputs["book"] = "180000000"
+	s.Inputs["ca"] = "180000000"
+	s.Inputs["intangibles"] = ""
+	if Evaluate(s, a).Status != Match {
+		t.Fatal("NCAV exactly 2/3")
+	}
+	s.Inputs["ca"] = "179999999"
+	if Evaluate(s, a).Status != Insufficient {
+		t.Fatal("missing tangible book with failing NCAV")
+	}
+	s.Inputs["book"] = "20000000"
+	s.Inputs["earnings"] = "1000000"
+	if Evaluate(s, p).Metrics["graham_discount"].State != Fail {
+		t.Fatal("Graham")
+	}
+}
+func TestThreeStates(t *testing.T) {
+	for _, tc := range []struct{ x, y, and, or string }{
+		{Pass, Pass, Pass, Pass}, {Pass, Fail, Fail, Pass}, {Pass, Unknown, Unknown, Pass},
+		{Fail, Fail, Fail, Fail}, {Fail, Unknown, Fail, Unknown}, {Unknown, Unknown, Unknown, Unknown},
+	} {
+		for _, states := range [][]string{{tc.x, tc.y}, {tc.y, tc.x}} {
+			if solution(states, false) != tc.and || solution(states, true) != tc.or {
+				t.Fatal(tc)
+			}
+		}
+	}
+}
+func TestQuery(t *testing.T) {
+	p := policy(t, map[string]string{"limit": "1", "max_pe": "16"})
+	ss := demo.Stocks()
+	other := ss[0]
+	other.Excluded = "fund"
+	other.Ticker = "ALT"
+	q := Query{Policy: p}
+	q.Add(other)
+	for _, s := range ss {
+		q.Add(s)
+	}
+	rows, c := q.Finish()
+	if len(rows) != 1 || rows[0].Stock.Ticker != "SYNA" || rows[0].Rank != 1 || c.Matched != 2 || c.Insufficient != 1 || c.Excluded != 1 || c.Evaluated != 3 {
+		t.Fatal(c)
+	}
+	q = Query{Policy: p, Ticker: "ALT"}
+	q.Add(other)
+	q.Add(ss[0])
+	rows, c = q.Finish()
+	if len(rows) != 1 || c.Excluded != 1 || rows[0].Status != Excluded {
+		t.Fatal(c)
+	}
+	q = Query{Policy: policy(t, nil)}
+	q.Add(ss[1])
+	rows, c = q.Finish()
+	if rows == nil || len(rows) != 0 || c.Rejected != 1 {
+		t.Fatal(c)
+	}
+	l, r := Evaluate(ss[0], p), Evaluate(ss[0], p)
+	if compare(l, r) != 0 {
+		t.Fatal("equality")
+	}
+	l.Stock.CIK = "2"
+	if compare(l, r) <= 0 {
+		t.Fatal("CIK tie")
+	}
+	l.Stock.Ticker = "AA"
+	if compare(l, r) >= 0 {
+		t.Fatal("ticker tie")
+	}
+	for i := range l.sortKeys {
+		l.sortKeys[i] = big.NewRat(2, 1)
+		r.sortKeys[i] = big.NewRat(3, 1)
+		if compare(l, r) >= 0 {
+			t.Fatal(i)
+		}
+		l.sortKeys[i] = nil
+		if compare(l, r) <= 0 || compare(r, l) >= 0 {
+			t.Fatal("nil", i)
+		}
+		r.sortKeys[i] = nil
+	}
+	if test(metrics.Parse("10"), "off", true, "").State != Disabled {
+		t.Fatal("disabled")
+	}
+}
+func BenchmarkScreen(b *testing.B) {
+	p, _ := config.Resolve(nil, nil)
+	s := demo.Stocks()[0]
+	for b.Loop() {
+		q := Query{Policy: p}
+		for range 10000 {
+			q.Add(s)
+		}
+		q.Finish()
+	}
+}

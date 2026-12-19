@@ -1,0 +1,290 @@
+// Package cache publishes immutable normalized snapshots and small replay manifests.
+package cache
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jsirianni/market/internal/config"
+	"github.com/jsirianni/market/internal/domain"
+)
+
+// Snapshot identifies one immutable sequence of issuer records.
+type Snapshot struct {
+	ID        string    `json:"snapshot"`
+	PriceDate string    `json:"price_date"`
+	Collected time.Time `json:"collected"`
+	Scope     string    `json:"scope,omitempty"`
+	Count     int       `json:"count"`
+}
+
+// Run records the exact inputs and screening policy used for one evaluation.
+type Run struct {
+	Snapshot
+	Policy config.Policy `json:"policy"`
+}
+
+// Store is a single command's handle to a cache directory.
+type Store struct {
+	root   *os.Root
+	Dir    string
+	locked bool
+}
+
+// Open creates the directory if necessary and confines cache I/O to that root.
+func Open(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	return &Store{root: root, Dir: dir}, err
+}
+
+// Close releases resources and any lock acquired by this command.
+func (s *Store) Close() {
+	s.Unlock()
+	_ = s.root.Close()
+}
+
+// Lock excludes another refresh or clear. Never steal a long-running refresh's lock.
+func (s *Store) Lock() error {
+	if err := s.root.Mkdir("refresh.lock", 0700); err != nil {
+		return fmt.Errorf("cache busy or unwritable (check refresh.lock after a crash): %w", err)
+	}
+	s.locked = true
+	return nil
+}
+
+// Unlock leaves another command's lock alone if this handle failed to acquire one.
+func (s *Store) Unlock() {
+	if s.locked {
+		_ = s.root.Remove("refresh.lock")
+		s.locked = false
+	}
+}
+
+var validID = regexp.MustCompile(`^[a-f0-9]{64}$`)
+var artifact = regexp.MustCompile(`^(?:snapshot|run|current)-[a-f0-9]{64}\.json$|^staging-market-([A-Z2-7]{26}|[0-9]+)$`)
+
+func sum(data []byte) string    { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+func current(key string) string { return "current-" + sum([]byte(key)) + ".json" }
+
+// Clear removes only market's own records and abandoned download files.
+func (s *Store) Clear() error {
+	if !s.locked {
+		return errors.New("cache clear requires an exclusive lock")
+	}
+	entries, err := fs.ReadDir(s.root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	return clearEntries(entries, s.root.Remove)
+}
+
+func clearEntries(entries []fs.DirEntry, remove func(string) error) error {
+	for _, entry := range entries {
+		if artifact.MatchString(entry.Name()) && entry.Type().IsRegular() {
+			if err := remove(entry.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// publish stages data inside the same directory. Only a fully synced file becomes visible.
+func (s *Store) publish(write func(io.Writer) (string, error)) error {
+	name := "staging-market-" + rand.Text()
+	f, err := s.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = s.root.Remove(name) }()
+	target, err := write(f)
+	if err == nil {
+		err = f.Sync()
+	}
+	return renameIfOK(s.root, name, target, errors.Join(err, f.Close()))
+}
+
+func renameIfOK(root *os.Root, from, to string, err error) error {
+	if err != nil {
+		return err
+	}
+	return root.Rename(from, to)
+}
+
+func (s *Store) save(name string, data []byte) error {
+	return s.publish(func(w io.Writer) (string, error) {
+		_, err := w.Write(data)
+		return name, err
+	})
+}
+
+type manifest struct {
+	Snapshot
+	Digest string `json:"sha256"`
+}
+
+func (snap Snapshot) digest() string {
+	return sum([]byte(fmt.Sprintf("%s\n%s\n%s\n%q\n%d", snap.ID, snap.PriceDate, snap.Collected.Format(time.RFC3339Nano), snap.Scope, snap.Count)))
+}
+
+// Publish commits the data before switching the active pointer for this scope.
+func (s *Store) Publish(stocks []domain.Stock, now time.Time, scope string) (Snapshot, error) {
+	var snap Snapshot
+	if len(stocks) == 0 || now.IsZero() || scope != "" && (len(stocks) != 1 || canonical(scope) != canonical(stocks[0].Ticker)) {
+		return snap, errors.New("empty or mismatched snapshot")
+	}
+	if _, err := time.Parse(time.DateOnly, stocks[0].PriceDate); err != nil {
+		return snap, errors.New("invalid snapshot date")
+	}
+	snap = Snapshot{PriceDate: stocks[0].PriceDate, Collected: now, Scope: scope, Count: len(stocks)}
+	err := s.publish(func(w io.Writer) (string, error) {
+		h := sha256.New()
+		if err := encode(io.MultiWriter(w, h), stocks); err != nil {
+			return "", err
+		}
+		snap.ID = hex.EncodeToString(h.Sum(nil))
+		return "snapshot-" + snap.ID + ".json", nil
+	})
+	if err != nil {
+		return snap, err
+	}
+	b, err := json.Marshal(manifest{snap, snap.digest()})
+	if err != nil {
+		return snap, err
+	}
+	if err := s.save(current(scope), b); err != nil {
+		return Snapshot{}, err
+	}
+	return snap, nil
+}
+
+func canonical(ticker string) string { return strings.ReplaceAll(ticker, "-", ".") }
+
+const recordLimit = 8 << 20
+
+func encode(w io.Writer, stocks []domain.Stock) error {
+	seen := make(map[string]bool, len(stocks))
+	for _, stock := range stocks {
+		key := canonical(stock.Ticker)
+		if key == "" || seen[key] || stock.PriceDate != stocks[0].PriceDate {
+			return errors.New("empty or duplicate ticker or mixed price dates")
+		}
+		seen[key] = true
+		b, err := json.Marshal(stock)
+		if err != nil || len(b) >= recordLimit {
+			return errors.New("invalid or oversized stock record")
+		}
+		if n, err := w.Write(append(b, '\n')); err != nil || n != len(b)+1 {
+			return errors.Join(io.ErrShortWrite, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) metadata(name string) ([]byte, error) {
+	f, err := s.root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if len(data) > limit {
+		return nil, errors.New("oversized cache metadata")
+	}
+	return data, err
+}
+
+// Current reads and verifies the active manifest. Walk verifies its data.
+func (s *Store) Current(scope string) (Snapshot, error) {
+	var snap manifest
+	data, err := s.metadata(current(scope))
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if json.Unmarshal(data, &snap) != nil || !validID.MatchString(snap.ID) || snap.Count < 1 || snap.Scope != scope || snap.Digest != snap.digest() {
+		return Snapshot{}, errors.New("invalid cache manifest")
+	}
+	return snap.Snapshot, nil
+}
+
+// SaveRun writes a content-addressed record for reproducible replay.
+func (s *Store) SaveRun(r Run) (string, error) {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return "", err
+	}
+	// Avoid creating a dangling run when clear races a completed walk.
+	if !s.locked {
+		if err := s.Lock(); err != nil {
+			return "", err
+		}
+		defer s.Unlock()
+	}
+	if !validID.MatchString(r.ID) {
+		return "", errors.New("invalid snapshot ID")
+	}
+	if _, err := s.root.Stat("snapshot-" + r.ID + ".json"); err != nil {
+		return "", err
+	}
+	id := sum(data)
+	return id, s.save("run-"+id+".json", data)
+}
+
+// Replay verifies the saved policy and snapshot reference against the run ID.
+func (s *Store) Replay(id string) (Run, error) {
+	var r Run
+	if !validID.MatchString(id) {
+		return r, errors.New("invalid run ID")
+	}
+	data, err := s.metadata("run-" + id + ".json")
+	if err != nil {
+		return r, err
+	}
+	if sum(data) != id || json.Unmarshal(data, &r) != nil || !validID.MatchString(r.ID) {
+		return r, errors.New("invalid saved run")
+	}
+	return r, nil
+}
+
+// Walk keeps at most one issuer in the decoder. Callers discard output on checksum failure.
+func (s *Store) Walk(snap Snapshot, visit func(domain.Stock)) error {
+	if !validID.MatchString(snap.ID) {
+		return errors.New("invalid snapshot ID")
+	}
+	f, err := s.root.Open("snapshot-" + snap.ID + ".json")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	scan := bufio.NewScanner(io.TeeReader(f, h))
+	scan.Buffer(make([]byte, 65536), recordLimit)
+	count := 0
+	for scan.Scan() {
+		var stock domain.Stock
+		if json.Unmarshal(scan.Bytes(), &stock) != nil || stock.PriceDate != snap.PriceDate {
+			return errors.New("corrupt stock record")
+		}
+		visit(stock)
+		count++
+	}
+	if scan.Err() != nil || count != snap.Count || snap.ID != hex.EncodeToString(h.Sum(nil)) {
+		return errors.New("snapshot integrity check failed")
+	}
+	return nil
+}

@@ -1,0 +1,53 @@
+# From a filing to a screen
+
+The screener pairs the latest available filing data in a snapshot with its unadjusted closing price. A filing dated Saturday can change an assessment that uses Friday's close. Results identify the later filing. The SEC [does not record exact first public availability](https://www.sec.gov/about/webmaster-frequently-asked-questions), so these are research estimates, unsuitable for historical backtests.
+
+## What a source means
+
+The [SEC Company Facts API](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) supplies standard facts for a whole reporting entity. Both an archive member and an individual lookup run through [the same normalizer](internal/normalize/company.go). Company extensions, business segments and class details can be absent.
+
+The normalizer checks the issuer's CIK, limits each document to 32 MiB and reads at most 5,000 records for each supported concept and unit. It keeps at most four years of relevant observations plus leap days. A malformed document, a mismatched CIK or a series that exceeds a limit fails the import.
+
+The sources of an input retain its qualified tag, raw number, unit, start when applicable, end, filing date, form, accession and supplied fiscal labels. The enclosing record identifies the issuer and price date. A derived input can have multiple sources. Calculations use exact fractions before rounding for display.
+
+## Periods and corrections
+
+- Accept 10-K, 10-Q and their amendments. Use USD for money and shares for counts. Ignore reported periods ending after the price date and filings dated after the collection cutoff. The date of the latest eligible monetary fact determines the reporting end.
+- Group by concept and actual dates. Prefer the latest eligible filing for each group. Keep unchanged facts when an amendment replaces only some items. Equal amounts on the same filing date count once. Conflicting values on that date leave the fact unavailable.
+- Take balances on the selected date. Opening balances come from the day before the trailing period begins. Missing dates stay missing. Fiscal labels are descriptive because a later filing can repeat prior periods with its own fiscal year label.
+- Accept duration windows of 84–98, 175–189, 266–280 and 364–371 days inclusive. These account for calendar quarters, leap years and 52 or 53 weeks. A full fiscal year requires a 10-K or amendment. A short transition period cannot serve as a year.
+- Use the full year when it ends at the reporting date. At an interim date, add current year to date to the latest annual total and subtract the comparable prior year to date. Both cumulative periods must start at their respective fiscal year boundaries and cover the same number of quarters.
+- Alternatively use four adjacent quarters spanning a valid year. A quarter may equal a cumulative amount less the preceding cumulative amount with the same fiscal start. An incomplete chain or ambiguous interval cannot support that calculation. Only additive flows qualify.
+
+For example, operating cash flow of $90 million last year, $17 million this first quarter and $45 million in the previous first quarter gives $62 million for the trailing year. Without that $45 million or a complete four-quarter alternative, trailing cash flow stays unavailable.
+
+## Mapping registry v1
+
+The [SEC taxonomy catalog](https://www.sec.gov/data-research/structured-data/taxonomies-schemas/standard-taxonomies/operating-companies) and [FASB definitions](https://xbrl.fasb.org/us-gaap/2026/elts/us-gaap-doc-2026.xml) describe the concepts. All entries below use `us-gaap` unless specified.
+
+| Input | Selection rule |
+| --- | --- |
+| Total and current balances | Use `Assets`, `Liabilities`, `AssetsCurrent`, `LiabilitiesCurrent` and `CashAndCashEquivalentsAtCarryingValue`. |
+| Debt | Add `ShortTermBorrowings` to `LongTermDebt`. The latter can equal `LongTermDebtCurrent` plus `LongTermDebtNoncurrent`. The basis excludes leases. Do not add lease-inclusive aggregates. |
+| Intangibles | Use `IntangibleAssetsNetIncludingGoodwill` or `Goodwill` plus `IntangibleAssetsNetExcludingGoodwill`. When both paths exist, debt and intangibles each require agreement. |
+| Common book | Use `StockholdersEquity` with explicit zero preferred shares outstanding or, absent that count, zero preferred shares issued. Positive or uncertain preferred claims and known nonzero temporary equity prevent valuation of common book. Par value cannot establish a preferred claim. |
+| Noncontrolling interest | Use `MinorityInterest` or subtract parent equity from `StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest`. An exact balance of assets less liabilities less parent equity can support a zero residual. A mismatch against the reported amount flags unreconciled claims. |
+| Common earnings | Prefer `NetIncomeLossAvailableToCommonStockholdersBasic`. Otherwise subtract `PreferredStockDividendsAndOtherAdjustments` from `NetIncomeLoss`. Without adjustments, use parent earnings only with evidence of zero preferred claims at both endpoints. |
+| Consolidated results | Use `ProfitLoss`, `IncomeTaxExpenseBenefit`, `OperatingIncomeLoss` and `InterestExpense`. EBIT starts with consolidated profit plus tax and interest, consistent with [SEC guidance](https://www.sec.gov/rules-regulations/staff-guidance/corporation-finance-interpretations/non-gaap-financial-measures). Adding `DepreciationDepletionAndAmortization` produces a flagged proxy that can include depletion. |
+| Cash flows | Subtract `PaymentsToAcquirePropertyPlantAndEquipment` from `NetCashProvidedByUsedInOperatingActivities`. Keep negative operating cash flow. Reject inverted purchase signs, including a negative prior cumulative component. |
+| Annual results | Use the latest full year, the preceding contiguous year and opening assets for that earlier year. Annual history is withheld when the latest full year ends more than 280 days before the reporting end. Prefer `RevenueFromContractWithCustomerExcludingAssessedTax`, then `Revenues`, then `SalesRevenueNet`. Use `GrossProfit` or revenue less `CostOfRevenue`. |
+| Issuance | Positive `ProceedsFromIssuanceOfCommonStock` indicates issuance. Award the annual no-issuance signal only when both proceeds and `StockIssuedDuringPeriodSharesNewIssues` explicitly equal zero. |
+
+The conservative evidence rules can leave many ratios unavailable. A missing purchase, debt, issuance or preferred stock fact never becomes an inferred zero merely because the tag is absent.
+
+## Shares and corporate actions
+
+Use the most recent eligible observation from `CommonStockSharesOutstanding` or `dei:EntityCommonStockSharesOutstanding`. The [SEC describes their different dates and potential scaling errors](https://www.sec.gov/newsroom/whats-new/osd-announcement-110520-scaling-errors). Retain the original observation as the first source, then each [split](https://massive.com/docs/rest/stocks/corporate-actions/splits) in date order.
+
+Multiply the observed count by each exact `split_to / split_from` after the observation through the price date. For example, 500 shares before a two-for-one split followed by a one-for-five reverse split become 200 shares. A split on the observation date is already reflected in that observation.
+
+Reject unverified histories, nonpositive counts or ratios, duplicate event dates, observations outside the 550-day history and events between observation and filing that could already be reflected in restated counts. After adjustment, conflicting counts on one date or counts differing by a factor of 100 or more prevent valuation. A difference of at least 1.25 times across dates triggers a warning. The provider layer separately withholds share counts when it cannot establish a single common class.
+
+## Validation boundary
+
+All examples and tests use synthetic inputs. Before relying on live screens, compare the selected periods, debt basis, common claims and adjusted shares against the actual filings for a range of issuers. Measure how often the required evidence is missing, especially preferred shares, capital spending and annual issuance. These checks require separate live validation.
