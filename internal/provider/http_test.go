@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -146,5 +147,48 @@ func TestDownload(t *testing.T) {
 	}
 	if err := d.receive(&http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data))}, 3); err == nil {
 		t.Fatal("oversize")
+	}
+}
+
+type shortWriter struct{}
+
+func (shortWriter) Write([]byte) (int, error) { return 0, nil }
+
+func TestLocalStorageFailureStopsRetries(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "secret-stage-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = io.WriteString(w, "secret-body")
+	}))
+	defer srv.Close()
+	c, err := newClient(Config{SEC: srv.URL, Massive: "http://127.0.0.1:2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.http.CloseIdleConnections()
+	err = c.get(t.Context(), srv.URL+"/data?key=secret", &download{file: f}, maxArchive, time.Second)
+	if requests.Load() != 1 || !errors.Is(err, ErrStorage) || !errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("got %d requests, storage failure %v", requests.Load(), err)
+	}
+	if _, err := (stageWriter{shortWriter{}}).Write([]byte("data")); !errors.Is(err, ErrStorage) || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatal(err)
+	}
+	if err := visitArchive(t.Context(), f, 100, nil, nil); !errors.Is(err, ErrStorage) || !errors.Is(err, os.ErrClosed) || strings.Contains(err.Error(), "secret") {
+		t.Fatal("read failure misclassified", err)
+	}
+	if err := visitArchive(t.Context(), strings.NewReader("bad"), 3, nil, nil); err == nil || errors.Is(err, ErrStorage) {
+		t.Fatal("bad provider content misclassified as local storage", err)
+	}
+	var cleanup error
+	finishStage(f, &cleanup)
+	if !errors.Is(cleanup, ErrStorage) || !errors.Is(cleanup, os.ErrClosed) || strings.Contains(cleanup.Error(), "secret") {
+		t.Fatal("close failure misclassified", cleanup)
 	}
 }

@@ -63,9 +63,16 @@ func TestDecisions(t *testing.T) {
 	if Evaluate(s, p).Metrics["interest_coverage"].State != Pass {
 		t.Fatal("debt free")
 	}
+	s.Inputs["liabilities"] = "30000000"
 	s.Inputs["book"] = "180000000"
 	s.Inputs["ca"] = "180000000"
 	s.Inputs["intangibles"] = ""
+	if r := Evaluate(s, a); r.Status != Insufficient || r.Quality != 2 ||
+		r.Metrics["price_ncav"].Code != "unreconciled_balance_sheet" ||
+		r.Metrics["current_ratio"].Code != "unreconciled_balance_sheet" {
+		t.Fatal("current liabilities above total liabilities must not earn a match or liquidity point", r)
+	}
+	s.Inputs["cl"] = "30000000"
 	if Evaluate(s, a).Status != Match {
 		t.Fatal("NCAV exactly 2/3")
 	}
@@ -156,5 +163,28 @@ func BenchmarkScreen(b *testing.B) {
 			q.Add(s)
 		}
 		q.Finish()
+	}
+}
+
+func TestReasonsAndConflicts(t *testing.T) {
+	p := policy(t, nil)
+	ss := demo.Stocks()
+	if got := Evaluate(ss[2], p).Metrics["fcf_yield"]; got.Code != "missing_capex" || got.State != Unknown {
+		t.Fatal(got)
+	}
+	s := ss[0]
+	s.Inputs["earnings"] = "0"
+	if got := Evaluate(s, p).Metrics["pe"].Code; got != "nonpositive_earnings" {
+		t.Error(got)
+	}
+	s.End = "2023-12-31"
+	if got := Evaluate(s, p).Metrics["pe"].Code; got != "stale_financials" {
+		t.Error(got)
+	}
+	s.Excluded = "ambiguous ticker"
+	q := Query{Policy: p, Ticker: s.Ticker}
+	q.Add(s)
+	if rows, c := q.Finish(); len(rows) != 0 || c.Universe != 0 {
+		t.Error(rows, c)
 	}
 }

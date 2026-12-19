@@ -145,7 +145,14 @@ func (idx *index) flow(t trailing, tag string) value {
 	}
 	total := idx.get(t.annual, tag)
 	if t.annual.end != idx.end {
-		total = total.plus(idx.get(t.current, tag)).minus(idx.get(t.prior, tag))
+		// Adding the current year first could hide an impossible negative
+		// remainder, e.g. prior Q1 spending higher than the full-year total.
+		remainder := total.minus(idx.get(t.prior, tag))
+		if nonnegativeFlow(tag) && remainder.n != nil && remainder.n.Sign() < 0 {
+			idx.notes["Negative fiscal year remainder for "+tag+" on "+t.annual.end] = true
+			return value{}
+		}
+		total = remainder.plus(idx.get(t.current, tag))
 	}
 	if total.n != nil {
 		return total
@@ -154,6 +161,10 @@ func (idx *index) flow(t trailing, tag string) value {
 		part := idx.get(q.direct, tag)
 		if part.n == nil {
 			part = idx.get(q.cumulative, tag).minus(idx.get(q.prior, tag))
+			if nonnegativeFlow(tag) && part.n != nil && part.n.Sign() < 0 {
+				idx.notes["Negative derived quarter for "+tag+" on "+q.cumulative.end] = true
+				return value{}
+			}
 		}
 		if i == 0 {
 			total = part

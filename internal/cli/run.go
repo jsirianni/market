@@ -220,6 +220,9 @@ func (a app) snapshot(ctx context.Context, cfg provider.Config, store *cache.Sto
 	defer store.Unlock()
 	stocks, e := a.fetch(ctx, cfg, o.ticker)
 	if e != nil {
+		if errors.Is(e, provider.ErrStorage) {
+			return empty, 1, e
+		}
 		if errors.Is(e, provider.ErrUnknown) {
 			return empty, 3, e
 		}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,25 +24,34 @@ var exchanges = map[string]string{
 }
 var fund = regexp.MustCompile(`(?i)\b(ETF|ETN|FUND|TRUST|REIT)\b`)
 
-func classify(s security, l listing, meta submission, classes int) string {
+// priceIssue verifies that the grouped close belongs to this US listing and
+// can be compared with USD filing amounts, regardless of screen eligibility.
+func priceIssue(s security, l listing) string {
 	if s.Excluded != "" {
 		return s.Excluded
 	}
 	if strings.EqualFold(s.exchange, "OTC") || l.Market == "otc" {
 		return "OTC"
 	}
-	if cik(l.CIK) != s.CIK || !l.Active || l.Market != "stocks" {
+	if symbol(l.Ticker) != symbol(s.Ticker) || cik(l.CIK) != s.CIK || !l.Active || l.Market != "stocks" {
 		return "unverified listing identity"
 	}
 	venue := exchanges[strings.ToUpper(s.exchange)]
-	if l.Exchange == "" || !strings.Contains(" "+venue+" ", " "+l.Exchange+" ") {
+	if !slices.Contains(strings.Fields(venue), l.Exchange) {
 		return "exchange mismatch"
-	}
-	if l.Type != "CS" {
-		return "unsupported security type " + l.Type
 	}
 	if l.Locale != "us" || !strings.EqualFold(l.Currency, "usd") {
 		return "non-US or non-USD listing"
+	}
+	return ""
+}
+
+func classify(s security, l listing, meta submission, classes int) string {
+	if issue := priceIssue(s, l); issue != "" {
+		return issue
+	}
+	if l.Type != "CS" {
+		return "unsupported security type " + l.Type
 	}
 	if meta.foreign {
 		return "foreign reporting issuer"
@@ -106,7 +116,7 @@ func Fetch(ctx context.Context, cfg Config, ticker string) ([]domain.Stock, erro
 		s := row.Stock
 		s.PriceDate = m.date
 		s.Excluded = classify(row, m.listings[key], metadata[row.CIK], m.classes[row.CIK])
-		if cik(m.listings[key].CIK) == s.CIK && row.Excluded == "" && s.Excluded != "exchange mismatch" && s.Excluded != "unverified listing identity" {
+		if priceIssue(row, m.listings[key]) == "" {
 			s.Price = m.prices[key]
 			if s.Price != "" {
 				matched++

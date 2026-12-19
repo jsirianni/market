@@ -48,7 +48,7 @@ func TestCLI(t *testing.T) {
 	for name, test := range map[string]func(*testing.T, harness){
 		"screen": checkScreen, "lookup": checkLookup, "demo": checkDemo,
 		"failures": checkFailures, "recovery": checkRecovery, "unusable": checkUnusable,
-		"interrupt": checkInterrupt,
+		"interrupt": checkInterrupt, "ambiguity": checkAmbiguity, "loss": checkLoss,
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := harness{exe, t.TempDir(), t.TempDir(), clock, mockProviders(t)}
@@ -234,6 +234,12 @@ func checkDemo(t *testing.T, h harness) {
 	if !strings.Contains(out, "SYNB") || !strings.Contains(out, "REJECTED") || err != "" {
 		t.Fatalf("demo company: %s / %s", out, err)
 	}
+	for _, tc := range []struct{ ticker, maxDays, code string }{{"SYNC", "180", "missing_capex"}, {"SYNA", "5", "stale_financials"}} {
+		jsonOut, _ := h.run(t, 3, "company", tc.ticker, "--demo", "--format", "json", "--max-days", tc.maxDays, "--warn-days", "1")
+		if !strings.Contains(jsonOut, `"reason_code":"`+tc.code+`"`) {
+			t.Fatal(jsonOut)
+		}
+	}
 	h.run(t, 5, "screen")
 	h.run(t, 2, "screen", "--demo", "--min-fcf-yield", "6")
 	h.cache = h.exe // A regular file cannot hold the cache directory.
@@ -366,4 +372,29 @@ func checkRecovery(t *testing.T, h harness) {
 	h.run(t, 0, "cache", "clear")
 	h.run(t, 3, "screen", "--offline")
 	h.assertRequests(t)
+}
+
+func checkAmbiguity(t *testing.T, h harness) {
+	t.Helper()
+	h.set(tickers, response{code: 200, body: []byte(`{"fields":["cik","name","ticker","exchange"],"data":[[2,"Bravo","BRAV","Nasdaq"],[1,"Alfa","ALFA","Nasdaq"],[3,"Charlie","BRAV","Nasdaq"]]}`)})
+	h.run(t, 3, "company", "BRAV")
+	h.assertRequests(t, tickers)
+	snap := h.json(t, 0, "screen")
+	h.assertRequests(t, tickers, holiday, closeDate, listings, splits, issuers, facts)
+	for _, args := range [][]string{{"company", "BRAV"}, {"company", "BRAV", "--run", snap.Run}} {
+		out, diagnostic := h.run(t, 3, args...)
+		if out != "" || !strings.Contains(diagnostic, "ambiguous") {
+			t.Fatal(out, diagnostic)
+		}
+	}
+	h.assertRequests(t)
+}
+func checkLoss(t *testing.T, h harness) {
+	t.Helper()
+	h.wantCIK = "0000000002"
+	h.set(oneFacts, response{code: 200, body: financials(t, 2, false, true)})
+	out, _ := h.run(t, 0, "company", "BRAV", "--format", "json")
+	if !strings.Contains(out, `"reason_code":"nonpositive_earnings"`) {
+		t.Fatal(out)
+	}
 }

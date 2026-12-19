@@ -16,6 +16,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jsirianni/market/internal/config"
+	"github.com/jsirianni/market/internal/metrics"
 )
 
 const (
@@ -98,14 +101,41 @@ func TestFetch(t *testing.T) {
 	if _, err = Fetch(t.Context(), cfg, "NONE"); !errors.Is(err, ErrUnknown) {
 		t.Fatal(err)
 	}
-	cfg.Dir += "/missing"
-	if _, err = Fetch(t.Context(), cfg, ""); err == nil {
-		t.Fatal("missing directory")
+	cfg.Dir += "/secret-missing"
+	if _, err = Fetch(t.Context(), cfg, ""); !errors.Is(err, ErrStorage) || !errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "secret") {
+		t.Fatal("missing directory was not classified or redacted", err)
 	}
 	multi := strings.Replace(validListing, "[", `[{"ticker":"OTHER","type":"CS","cik":"1","active":true},`, 1)
 	rows, err := Fetch(t.Context(), fixture(t, map[string]string{listPath: multi}), "")
 	if err != nil || rows[0].Excluded != "multiple common share classes" || rows[0].Inputs["shares"] != "" {
 		t.Fatal(rows, err)
+	}
+}
+
+func TestCompanyWithholdsUnverifiedPrice(t *testing.T) {
+	const balances = `
+		"AssetsCurrent":{"units":{"USD":[{"val":20,"end":"2026-05-01","form":"10-Q","filed":"2026-05-07","accn":"example"}]}},
+		"LiabilitiesCurrent":{"units":{"USD":[{"val":10,"end":"2026-05-01","form":"10-Q","filed":"2026-05-07","accn":"example"}]}},
+	`
+	doc := strings.Replace(validFacts, `"CommonStockSharesOutstanding"`, balances+`"CommonStockSharesOutstanding"`, 1)
+	for _, tc := range []struct{ from, to, reason string }{
+		{"usd", "CAD", "non-US or non-USD listing"},
+		{"usd", "", "non-US or non-USD listing"},
+		{`"us"`, `"ca"`, "non-US or non-USD listing"},
+		{"XNAS", "XNYS", "exchange mismatch"},
+		{"0000000001", "0000000002", "unverified listing identity"},
+	} {
+		t.Run(tc.from+"-"+tc.to, func(t *testing.T) {
+			cfg := fixture(t, map[string]string{listPath: strings.Replace(validListing, tc.from, tc.to, 1), facts + name: doc})
+			rows, err := Fetch(t.Context(), cfg, "ONE")
+			if err != nil || len(rows) != 1 || rows[0].Excluded != tc.reason || rows[0].Price != "" {
+				t.Fatal("unverified close available", rows, err)
+			}
+			ratios := metrics.Calculate(rows[0], config.Policy{MaxDays: 180, WarnDays: 135, ShareDays: 120}).Ratios
+			if ratios["market_cap"] != nil || ratios["current_ratio"] == nil || ratios["current_ratio"].RatString() != "2" {
+				t.Fatal("unexpected price-dependent or balance-sheet results", ratios)
+			}
+		})
 	}
 }
 

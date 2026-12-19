@@ -64,7 +64,7 @@ func parse(args []string, get func(string) string) (options, error) {
 		if len(args) == 0 || !tickerPattern.MatchString(strings.ToUpper(args[0])) {
 			return o, errors.New("company requires a ticker")
 		}
-		o.ticker, args = strings.ToUpper(args[0]), args[1:]
+		o.ticker, args = strings.ReplaceAll(strings.ToUpper(args[0]), "-", "."), args[1:]
 	case "screen":
 	default:
 		return o, fmt.Errorf("unknown command %q", o.cmd)

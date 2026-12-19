@@ -20,9 +20,10 @@ type Inputs map[string]Num
 
 // Values keeps computed ratios and annual signals distinct from screening rules.
 type Values struct {
-	Ratios   Inputs
-	Signals  map[string]*bool
-	Warnings []string
+	Ratios      Inputs
+	Unavailable map[string]string
+	Signals     map[string]*bool
+	Warnings    []string
 }
 
 var number = regexp.MustCompile(`^-?[0-9]{1,80}(\.[0-9]{1,80}|/[1-9][0-9]{0,79}|(\.[0-9]{1,30})?[eE][-+]?[0-9]{1,2})?$`)
@@ -144,6 +145,17 @@ func age(a, b string) int {
 	return int(p.Sub(f).Hours() / 24)
 }
 
+func exceeds(component, total Num) bool {
+	return component != nil && total != nil && component.Cmp(total) > 0
+}
+
+// The latest and annual statements can have different period ends. Check
+// totals on each one before using it for liquidity, NCAV or the F-score.
+func currentConflict(in Inputs, suffix string) bool {
+	return exceeds(in["ca"+suffix], in["assets"+suffix]) ||
+		exceeds(in["cl"+suffix], in["liabilities"+suffix])
+}
+
 // Calculate applies freshness and financial validity rules before division.
 func Calculate(s domain.Stock, p config.Policy) Values {
 	var out Values
@@ -187,8 +199,22 @@ func Calculate(s domain.Stock, p config.Policy) Values {
 	}
 	interest := nonnegative(in["interest"])
 	ebit := add(in["profit"], in["tax"], interest)
-	ncav := sub(b, sub(in["assets"], in["ca"]))
-	if in["ca"] != nil && in["assets"] != nil && in["ca"].Cmp(in["assets"]) > 0 {
+	badCurrent := currentConflict(in, "")
+	if badCurrent {
+		in["ca"] = nil
+		out.Warnings = append(out.Warnings, "current assets or liabilities exceed their balance sheet total")
+	}
+	for i, period := range []string{"latest fiscal year", "prior fiscal year"} {
+		suffix := "_" + strconv.Itoa(i)
+		if currentConflict(in, suffix) {
+			in["ca"+suffix] = nil
+			out.Warnings = append(out.Warnings, "unreconciled liquidity inputs for "+period)
+		}
+	}
+	senior := add(nonnegative(in["liabilities"]), in["preferred"], in["minority"])
+	ncav := sub(in["ca"], senior)
+	total := add(b, senior)
+	if total == nil || in["assets"] == nil || in["assets"].Cmp(total) != 0 {
 		ncav = nil
 	}
 	g, gsq := graham(m, e, b)
@@ -202,5 +228,57 @@ func Calculate(s domain.Stock, p config.Policy) Values {
 		"interest_coverage": Ratio(ebit, interest), "f_score": f, "graham_discount": g, "price_squared": gsq,
 		"price_ncav": Ratio(m, ncav),
 	}
+	in["price"] = price
+	out.Unavailable = make(map[string]string)
+	for k, keys := range dependencies {
+		if out.Ratios[k] != nil {
+			continue
+		}
+		code := invalid[k]
+		for _, key := range keys {
+			if in[key] == nil {
+				code = "missing_" + key
+				break
+			}
+			if positiveInput[key] && !Positive(in[key]) {
+				code = "nonpositive_" + key
+				break
+			}
+		}
+		switch {
+		case days < 0:
+			code = "invalid_period"
+		case days > p.MaxDays:
+			code = "stale_financials"
+		case badCurrent && (k == "price_ncav" || k == "current_ratio"):
+			code = "unreconciled_balance_sheet"
+		case k == "price_ncav" && ncav == nil && code == invalid[k]:
+			code = "unreconciled_balance_sheet"
+		case k == "ev_ebitda" && ev == nil && code == invalid[k]:
+			code = "invalid_enterprise_value"
+		case len(keys) > 0 && keys[0] == "price" && m == nil && len(s.Sources["shares"]) == 0:
+			code = "missing_verified_shares"
+		}
+		out.Unavailable[k] = code
+	}
 	return out
+}
+
+// The order provides a stable first cause. A company report also exposes all raw inputs.
+var dependencies = map[string][]string{
+	"market_cap": {"price", "shares"}, "book": {"book"}, "earnings": {"earnings"},
+	"pe": {"price", "shares", "earnings"}, "pb": {"price", "shares", "book"},
+	"price_tangible_book": {"price", "shares", "book", "intangibles"},
+	"price_ncav":          {"price", "shares", "book", "assets", "liabilities", "ca", "preferred", "minority"},
+	"fcf_yield":           {"price", "shares", "cfo", "capex"},
+	"ev_ebitda":           {"price", "shares", "debt", "preferred", "minority", "cash", "profit", "tax", "interest", "da"},
+	"debt_equity":         {"book", "debt"}, "current_ratio": {"ca", "cl"},
+	"roic":              {"operating", "profit", "tax", "book", "debt", "cash", "preferred", "minority", "open_book", "open_debt", "open_preferred", "open_minority", "open_cash"},
+	"interest_coverage": {"interest", "profit", "tax"}, "graham_discount": {"price", "shares", "earnings", "book"},
+	"f_score": {},
+}
+var positiveInput = map[string]bool{"price": true, "shares": true, "earnings": true, "book": true, "cl": true}
+var invalid = map[string]string{
+	"market_cap": "invalid_share_basis", "price_tangible_book": "nonpositive_tangible_book", "price_ncav": "nonpositive_ncav",
+	"ev_ebitda": "nonpositive_ebitda", "roic": "invalid_tax_or_invested_capital", "interest_coverage": "zero_interest", "f_score": "incomplete_annual_signals",
 }

@@ -27,6 +27,51 @@ func TestFiscalYearBridge(t *testing.T) {
 	check(t, parse(t, f, nil), map[string]string{"earnings": "", "cfo": "", "capex": "", "assets": "57"})
 }
 
+func TestNegativeDerivedExpenses(t *testing.T) {
+	flowFacts := func(n string) map[string]string {
+		return map[string]string{capexTag: n, "InterestExpense": n, "DepreciationDepletionAndAmortization": n, cfoTag: n, commonTag: n}
+	}
+	for _, tc := range []struct{ name, priorYTD, wantTotal, wantExpense string }{
+		{"negative remainder masked by current spending", "60", "0", ""},
+		{"negative remainder masked by positive total", "50", "10", ""},
+		{"zero remainder", "20", "40", "40"},
+		{"positive remainder", "19", "41", "41"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixture{}
+			f.add(fy25, flowFacts("20"))
+			f.add(period{"2025-01-01", "2025-03-31"}, flowFacts(tc.priorYTD))
+			f.add(period{"2026-01-01", "2026-03-31"}, flowFacts("40"))
+			s := parse(t, f, nil)
+			check(t, s, map[string]string{"capex": tc.wantExpense, "interest": tc.wantExpense, "da": tc.wantExpense,
+				"cfo": tc.wantTotal, "earnings": tc.wantTotal})
+			if tc.wantExpense == "" && !slices.Contains(s.Warnings, "Negative fiscal year remainder for "+capexTag+" on "+annualEnd) {
+				t.Fatal(s.Warnings)
+			}
+		})
+	}
+	// With no annual fact the chain uses a direct quarter and three
+	// cumulative observations. Q2 = 6M - Q1, Q3 = 9M - 6M.
+	for _, tc := range []struct{ sixMonths, wantExpense, badEnd string }{
+		{"5", "", "2025-12-31"},  // Q2 = -3
+		{"32", "", "2026-03-31"}, // Q3 = -1
+		{"8", "38", ""},          // Exact zero Q2
+		{"17", "38", ""},
+	} {
+		f := fixture{}
+		f.add(period{"2025-04-01", "2025-06-30"}, flowFacts("7"))
+		f.add(period{"2025-07-01", "2025-09-30"}, flowFacts("8"))
+		f.add(period{"2025-07-01", "2025-12-31"}, flowFacts(tc.sixMonths))
+		f.add(period{"2025-07-01", "2026-03-31"}, flowFacts("31"))
+		s := parse(t, f, nil)
+		check(t, s, map[string]string{"capex": tc.wantExpense, "interest": tc.wantExpense, "da": tc.wantExpense,
+			"cfo": "38", "earnings": "38"})
+		if tc.badEnd != "" && !slices.Contains(s.Warnings, "Negative derived quarter for "+capexTag+" on "+tc.badEnd) {
+			t.Fatal(s.Warnings)
+		}
+	}
+}
+
 func TestFourQuarters(t *testing.T) {
 	f := fixture{}
 	quarters := []period{

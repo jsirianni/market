@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"maps"
 	"math"
 	"math/big"
 	"slices"
@@ -220,4 +221,58 @@ func TestShareBasisMissing(t *testing.T) {
 	s := sample()
 	delete(s.Sources, "shares")
 	assertNumber(t, "capitalization with unverified share date", Calculate(s, policy).Ratios["market_cap"], "")
+}
+
+func TestCurrentBalanceReconciliation(t *testing.T) {
+	for key, value := range map[string]string{"ca": "211", "cl": "81"} {
+		s := sample()
+		s.Inputs[key] = value
+		got := Calculate(s, policy)
+		for _, k := range []string{"price_ncav", "current_ratio"} {
+			if got.Ratios[k] != nil || got.Unavailable[k] != "unreconciled_balance_sheet" {
+				t.Fatalf("%s=%s: %s got %v %s", key, value, k, got.Ratios[k], got.Unavailable[k])
+			}
+		}
+		assertNumber(t, "independent earnings", got.Ratios["pe"], "10")
+	}
+	s := sample()
+	maps.Copy(s.Inputs, map[string]string{"ca_0": "2", "cl_0": "1", "ca_1": "1", "cl_1": "1", "assets_0": "2", "liabilities_1": "1"})
+	if b := Calculate(s, policy).Signals["higher_liquidity"]; b == nil || !*b {
+		t.Fatal("current amounts can equal totals")
+	}
+	for _, k := range []string{"assets_0", "liabilities_1"} {
+		old := s.Inputs[k]
+		s.Inputs[k] = "0"
+		got := Calculate(s, policy)
+		if got.Signals["higher_liquidity"] != nil || len(got.Warnings) == 0 {
+			t.Fatal(k, got)
+		}
+		assertNumber(t, "independent latest date", got.Ratios["current_ratio"], "2")
+		s.Inputs[k] = old
+	}
+}
+
+func TestUnavailable(t *testing.T) {
+	for _, tc := range []struct{ k, v, metric, reason string }{
+		{"liabilities", "95", "price_ncav", "unreconciled_balance_sheet"},
+		{"ca", "79", "price_ncav", "nonpositive_ncav"},
+		{"interest", "0", "interest_coverage", "zero_interest"},
+		{"cash", "300", "ev_ebitda", "invalid_enterprise_value"},
+		{"capex", "", "fcf_yield", "missing_capex"},
+		{"earnings", "-1", "pe", "nonpositive_earnings"},
+	} {
+		s := sample()
+		s.Inputs[tc.k] = tc.v
+		got := Calculate(s, policy)
+		if got.Ratios[tc.metric] != nil || got.Unavailable[tc.metric] != tc.reason {
+			t.Fatal(tc, got)
+		}
+	}
+	s := sample()
+	s.Inputs["assets"] = "100"
+	s.Inputs["ca"] = "100"
+	s.Inputs["liabilities"] = "95"
+	s.Inputs["book"] = "90"
+	delete(s.Inputs, "minority")
+	assertNumber(t, "unverified claims", Calculate(s, policy).Ratios["price_ncav"], "")
 }

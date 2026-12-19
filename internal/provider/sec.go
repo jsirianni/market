@@ -131,11 +131,32 @@ func directory(f io.ReaderAt, n int64) error {
 
 type visitor func(id string, r io.Reader) error
 
-func visitArchive(ctx context.Context, f io.ReaderAt, n int64, wanted map[string][]int, visit visitor) error {
-	if err := directory(f, n); err != nil {
+// ZIP and JSON decoders may replace underlying read errors with format errors.
+// Retain actual file failures, leaving a truncated or malformed ZIP as a data error.
+type stageReader struct {
+	io.ReaderAt
+	failure error
+}
+
+func (r *stageReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.ReaderAt.ReadAt(p, off)
+	if off >= 0 && err != nil && !errors.Is(err, io.EOF) {
+		r.failure = &storageError{"read", err}
+	}
+	return n, err
+}
+
+func visitArchive(ctx context.Context, f io.ReaderAt, n int64, wanted map[string][]int, visit visitor) (result error) {
+	source := &stageReader{ReaderAt: f}
+	defer func() {
+		if source.failure != nil {
+			result = source.failure
+		}
+	}()
+	if err := directory(source, n); err != nil {
 		return err
 	}
-	z, err := zip.NewReader(f, n)
+	z, err := zip.NewReader(source, n)
 	if err != nil {
 		return errors.New("corrupt SEC archive")
 	}
@@ -171,7 +192,13 @@ func visitArchive(ctx context.Context, f io.ReaderAt, n int64, wanted map[string
 	return nil
 }
 
-func (c *client) readSEC(ctx context.Context, path, only string, wanted map[string][]int, visit visitor) error {
+func finishStage(f *os.File, result *error) {
+	if err := errors.Join(f.Close(), os.Remove(f.Name())); err != nil {
+		*result = errors.Join(*result, &storageError{"close or remove", err})
+	}
+}
+
+func (c *client) readSEC(ctx context.Context, path, only string, wanted map[string][]int, visit visitor) (result error) {
 	if only != "" {
 		b, err := c.json(ctx, c.data+path+"CIK"+only+".json", entryLimit)
 		if err != nil {
@@ -181,9 +208,9 @@ func (c *client) readSEC(ctx context.Context, path, only string, wanted map[stri
 	}
 	f, err := os.CreateTemp(c.Dir, "staging-market-")
 	if err != nil {
-		return err
+		return &storageError{"create", err}
 	}
-	defer func() { _ = f.Close(); _ = os.Remove(f.Name()) }()
+	defer finishStage(f, &result)
 	d := &download{file: f}
 	if err := c.get(ctx, c.SEC+archives[path], d, maxArchive, 30*time.Minute); err != nil {
 		return err

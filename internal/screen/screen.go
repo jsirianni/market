@@ -31,6 +31,7 @@ type Metric struct {
 	Rule   string       `json:"rule"`
 	State  string       `json:"state"`
 	Reason string       `json:"reason,omitempty"`
+	Code   string       `json:"reason_code,omitempty"`
 }
 
 // Result carries the decision, its evidence and private exact ordering keys.
@@ -58,18 +59,6 @@ type Counts struct {
 
 // Order fixes the display sequence independently of map iteration.
 var Order = []string{"market_cap", "book", "earnings", "pe", "pb", "price_tangible_book", "price_ncav", "fcf_yield", "ev_ebitda", "debt_equity", "current_ratio", "roic", "interest_coverage", "graham_discount", "f_score"}
-var why = map[string]string{
-	"market_cap": "price or aligned shares missing", "book": "common equity missing", "earnings": "common earnings missing",
-	"pe": "missing capitalization or nonpositive/missing earnings", "pb": "missing capitalization or nonpositive/missing book",
-	"price_tangible_book": "missing capitalization, intangibles or positive tangible book",
-	"price_ncav":          "missing capitalization, reconciled net assets or positive NCAV",
-	"fcf_yield":           "missing operating cash flow, capex or capitalization",
-	"ev_ebitda":           "invalid enterprise value or missing/nonpositive EBITDA",
-	"debt_equity":         "missing debt or nonpositive/missing book", "current_ratio": "missing current assets or positive current liabilities",
-	"roic":              "incomplete operating income, tax or invested capital",
-	"interest_coverage": "missing EBIT or positive interest expense", "graham_discount": "missing capitalization or positive earnings/book",
-	"f_score": "annual signals incomplete",
-}
 
 func test(n metrics.Num, rule string, lower bool, reason string) Metric {
 	m := Metric{Rule: rule}
@@ -89,7 +78,8 @@ func test(n metrics.Num, rule string, lower bool, reason string) Metric {
 			}
 		}
 		m.State = Unknown
-		m.Reason = reason
+		m.Code = reason
+		m.Reason = strings.ReplaceAll(reason, "_", " ")
 	case rule == "display":
 		m.State = "info"
 	case rule == "> 0":
@@ -160,7 +150,7 @@ func Evaluate(s domain.Stock, p config.Policy) Result {
 	}
 	for _, k := range Order {
 		lower := k == "fcf_yield" || k == "current_ratio" || k == "roic" || k == "interest_coverage" || k == "f_score" || k == "graham_discount"
-		m := test(x[k], rules[k], lower, why[k])
+		m := test(x[k], rules[k], lower, data.Unavailable[k])
 		if k == "graham_discount" && x["price_squared"] != nil {
 			if x["price_squared"].Cmp(big.NewRat(9, 16)) <= 0 {
 				m.State = Pass
@@ -172,6 +162,9 @@ func Evaluate(s domain.Stock, p config.Policy) Result {
 		}
 		if k == "interest_coverage" && x["debt"] != nil && x["debt"].Sign() == 0 && x["interest"] != nil && x["interest"].Sign() == 0 {
 			m = Metric{State: Pass, Rule: "debt-free", Reason: "verified zero debt and interest"}
+		}
+		if m.State == Fail {
+			m.Code = "outside_threshold"
 		}
 		r.Metrics[k] = m
 	}
@@ -267,7 +260,7 @@ type Query struct {
 
 // Add incorporates one security into a bounded ranking.
 func (q *Query) Add(s domain.Stock) {
-	if q.Ticker != "" && strings.ReplaceAll(s.Ticker, "-", ".") != strings.ReplaceAll(q.Ticker, "-", ".") {
+	if q.Ticker != "" && (s.Excluded == "ambiguous ticker" || strings.ReplaceAll(s.Ticker, "-", ".") != strings.ReplaceAll(q.Ticker, "-", ".")) {
 		return
 	}
 	c := &q.Counts

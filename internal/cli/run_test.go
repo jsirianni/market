@@ -119,6 +119,12 @@ func TestRun(t *testing.T) {
 	check("company FAKE", 3)
 	fetchErr = provider.ErrAuth
 	check("screen", 5)
+	fetchErr = errors.Join(provider.ErrStorage, io.ErrShortWrite)
+	if out := check("screen", 1); out != "" {
+		t.Fatal("failed archive write should not return stale results", out)
+	}
+	check("refresh", 1)
+	check("screen --offline", 4)
 	fetchErr = nil
 	check("refresh", 0)
 	live := filepath.Join(base, "live-v1")
@@ -137,6 +143,8 @@ func TestRun(t *testing.T) {
 	}
 	check("cache status", 1)
 	check("cache clear", 0)
+	fetchErr = provider.ErrStorage
+	check("screen", 1)
 	fetchErr = errors.New("provider failed")
 	check("screen", 4)
 	fetchErr = nil
@@ -186,6 +194,42 @@ func TestEpoch(t *testing.T) {
 		tm, _ := time.Parse(time.RFC3339, stamp)
 		if epoch(tm) != want {
 			t.Error(stamp)
+		}
+	}
+}
+
+func TestShareClassAliases(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	a := defaultApp()
+	a.get = func(k string) string {
+		if k == "MARKET_CACHE_DIR" {
+			return dir
+		}
+		return ""
+	}
+	calls := 0
+	a.fetch = func(_ context.Context, _ provider.Config, ticker string) ([]domain.Stock, error) {
+		calls++
+		if ticker != "TWO.B" {
+			t.Fatal(ticker)
+		}
+		s := demo.Stocks()[0]
+		s.Ticker = "TWO-B"
+		return []domain.Stock{s}, nil
+	}
+	var r report.Report
+	for _, args := range [][]string{{"company", "TWO.B"}, {"company", "two-b", "--offline"}, {"company", "TWO-B", "--run"}} {
+		if args[len(args)-1] == "--run" {
+			args = append(args, r.RunID)
+		}
+		var buf bytes.Buffer
+		if code := a.run(t.Context(), append(args, "--format", "json"), &buf, io.Discard); code != 0 {
+			t.Fatal(code)
+		}
+		if err := json.Unmarshal(buf.Bytes(), &r); err != nil || len(r.Results) != 1 || r.Results[0].Stock.Ticker != "TWO-B" || calls != 1 {
+			t.Fatal(calls, err)
 		}
 	}
 }

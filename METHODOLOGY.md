@@ -37,13 +37,13 @@ Read [the fact selection rules](DATA.md) for tag names, units, amendments, input
 | Interest coverage | EBIT / gross interest expense, positive expense | ≥ 4 |
 | Piotroski F-score | Nine annual financial signals, all required for a total | ≥ 7 |
 | Graham discount | 1 − M / √(22.5 × E × B). Require E and B separately positive. | ≥ 25% |
-| Price/NCAV | M / (B − total assets + current assets), positive denominator | ≤ 2/3 |
+| Price/NCAV | M / (current assets − liabilities − preferred claims − minority interest), positive reconciled denominator | ≤ 2/3 |
 
 These research thresholds are assumptions. Only enabled strategy filters decide eligibility. The reference values for other measures provide context and do not add extra mandatory conditions. A company can pass the earnings screen and fail the asset screen.
 
 EBIT equals consolidated profit plus income tax and interest. The DD&A proxy may include depletion. Invested capital is common equity plus preferred claims, minority interest and debt, less cash. Require positive capital at both ends of the trailing year. Use the average of those balances and operating income times one minus the effective tax rate. The tax rate equals tax expense divided by pretax profit. Require positive pretax profit and a rate between zero and one inclusive.
 
-NCAV uses the common shareholders' residual after removing noncurrent assets. This is equivalent to subtracting liabilities and all senior claims from current assets on a reconciled balance sheet. See [Graham's formula](https://corporatefinanceinstitute.com/assets/The-Complete-Guide-to-Trading.pdf#page=63) and [the NCAV study](https://www.ivey.uwo.ca/media/3775553/testing_benjamin_grahams_net_current_asset_value_strategy_in_london.pdf).
+NCAV requires total assets to equal common book value plus liabilities and all verified senior claims. If current assets or current liabilities exceed their respective totals, both NCAV and current ratio are unavailable. The annual liquidity signal uses the same consistency checks for each fiscal year. See [Graham's formula](https://corporatefinanceinstitute.com/assets/The-Complete-Guide-to-Trading.pdf#page=63) and [the NCAV study](https://www.ivey.uwo.ca/media/3775553/testing_benjamin_grahams_net_current_asset_value_strategy_in_london.pdf).
 
 The [Piotroski signals](https://www.ivey.uwo.ca/media/3775523/value_investing_the_use_of_historical_financial_statement_information.pdf) test positive ROA, positive operating cash flow, improving ROA, cash flow above profit, declining long-term leverage, improving liquidity, no common issuance, improving gross margin and improving asset turnover. Use beginning assets for ROA and turnover and average assets for leverage. Report individual signals even if the whole score is unavailable. The score is advisory.
 

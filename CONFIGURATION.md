@@ -57,7 +57,7 @@ Each snapshot is a checksummed stream of normalized issuer records. A small per-
 
 ## Output
 
-The default format is `table`. Use `--format json` for a schema 1 object with a snapshot ID, dates, run ID when available, policy, counts, results and any warnings. Policy ratios use exact fraction strings. Result ratios use decimal numbers, so a yield of 0.08 means 8%. An unavailable metric has a null value and a reason. Each company carries normalized inputs and the facts behind those inputs.
+The default format is `table`. Use `--format json` for a schema 1 object with a snapshot ID, dates, run ID when available, policy, counts, results and any warnings. Policy ratios use exact fraction strings. Result ratios use decimal numbers, so a yield of 0.08 means 8%. An unavailable metric has a null value, a human-readable reason and a stable `reason_code` such as `missing_capex`, `stale_financials` or `nonpositive_earnings`. The code gives the first blocking cause. An ambiguous ticker is rejected on fresh, cached and replayed lookups. Periods and hyphens in a share-class symbol select the same entry. Each company carries normalized inputs and the facts behind those inputs.
 
 A screen returns ranked matches. Counts cover all securities before the row limit. A company lookup shows the individual decision, including exclusion or rejection. Several reasons can apply to a single security, so reason totals can exceed company counts. Diagnostics go to stderr.
 

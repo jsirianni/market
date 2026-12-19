@@ -33,8 +33,34 @@ var (
 	ErrAuth = errors.New("provider access denied")
 	// ErrUnknown reports an absent or ambiguous SEC symbol.
 	ErrUnknown = errors.New("unknown or ambiguous security")
+	// ErrStorage identifies local staging failures that must not trigger a retry.
+	ErrStorage = errors.New("local SEC archive storage failure")
 	contact    = regexp.MustCompile(`^[ -~]+ [^ @]+@[^ @]+\.[^ @]+$`)
 )
+
+// Preserve the underlying cause for errors.Is without printing paths or credentials.
+type storageError struct {
+	op    string
+	cause error
+}
+
+func (e *storageError) Error() string   { return ErrStorage.Error() + " (" + e.op + ")" }
+func (e *storageError) Unwrap() []error { return []error{ErrStorage, e.cause} }
+
+// Mark destination errors at the write boundary. A failed response body read
+// can be retried, but a failed write would just waste another download.
+type stageWriter struct{ io.Writer }
+
+func (w stageWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return n, &storageError{"write", err}
+	}
+	return n, nil
+}
 
 type client struct {
 	Config
@@ -131,10 +157,13 @@ func (d *download) receive(r *http.Response, limit int64) error {
 	}
 	var out io.Writer = &d.buf
 	if d.file != nil {
-		out = io.NewOffsetWriter(d.file, d.n)
+		out = stageWriter{io.NewOffsetWriter(d.file, d.n)}
 	}
 	n, err := io.Copy(out, io.LimitReader(r.Body, limit-d.n+1))
 	d.n += n
+	if errors.Is(err, ErrStorage) {
+		return err
+	}
 	if d.n > limit {
 		return errors.New("provider response too large")
 	}
@@ -188,6 +217,8 @@ func (c *client) get(ctx context.Context, raw string, d *download, limit int64, 
 		_ = r.Body.Close()
 		cancel()
 		switch {
+		case errors.Is(err, ErrStorage):
+			return err
 		case status == 401 || status == 403:
 			return fmt.Errorf("%w: %s HTTP %d", ErrAuth, name, status)
 		case status == 429 || status == 408 || status >= 500 || errors.Is(err, io.ErrUnexpectedEOF):

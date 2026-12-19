@@ -117,6 +117,7 @@ func TestCompany(t *testing.T) {
 		"profit": "10", "cfo": "14", "capex": "6", "tax": "5/2", "da": "11/2", "interest": "2", "operating": "15", "earnings": "10",
 		"open_book": "125", "open_debt": "24", "open_cash": "32", "open_preferred": "0", "open_minority": "0",
 		"assets_2": "150", "assets_1": "189", "assets_0": "210", "revenue_1": "35", "revenue_0": "47", "gross_1": "7",
+		"liabilities_0": "80", "liabilities_1": "64",
 		"gross_0": "11", "profit_1": "4", "profit_0": "10", "cfo_1": "5", "cfo_0": "14", "ltdebt_0": "20", "ltdebt_1": "21",
 		"ca_0": "100", "ca_1": "91", "cl_0": "50", "cl_1": "60", "issuance_0": "0", "issuance_1": "20",
 	})
@@ -151,6 +152,116 @@ func TestUnavailableAndFallbacks(t *testing.T) {
 	delete(f, "ShortTermBorrowings")
 	delete(f, "PreferredStockDividendsAndOtherAdjustments")
 	check(t, parse(t, f, nil), map[string]string{"debt": "", "earnings": ""})
+}
+
+func TestUnreconciledSeniorClaims(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		facts     map[string]string
+		duplicate string
+	}{
+		{"negative residual", map[string]string{"Assets": "100", "Liabilities": "25"}, ""},
+		{"unsupported positive residual", map[string]string{"Assets": "110", "Liabilities": "25"}, ""},
+		{"negative minority", map[string]string{"MinorityInterest": "-1"}, ""},
+		{"negative implied minority", map[string]string{totalTag: "79"}, ""},
+		{"inconsistent consolidated total", map[string]string{totalTag: "82", "MinorityInterest": "1"}, ""},
+		{"conflicting minority despite exact zero residual", map[string]string{"Assets": "100", "Liabilities": "20", "MinorityInterest": "0"}, "MinorityInterest"},
+		{"conflicting consolidated equity", map[string]string{totalTag: "80", "MinorityInterest": "0"}, totalTag},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixture{}
+			p := at(annualEnd)
+			f.add(p, map[string]string{"StockholdersEquity": "80", prefTag: "0", "AssetsCurrent": "90"})
+			f.add(p, tc.facts)
+			if tc.duplicate != "" {
+				f.add(p, map[string]string{tc.duplicate: "5"})
+			}
+			s := parse(t, f, nil)
+			check(t, s, map[string]string{"book": "", "preferred": "", "minority": "", "ca": "90"})
+			if !slices.Contains(s.Warnings, "Unreconciled senior claims on "+annualEnd) {
+				t.Fatal(s.Warnings)
+			}
+		})
+	}
+	// Positive minority is independently supported and reconciles exactly.
+	f := fixture{}
+	f.add(at(annualEnd), map[string]string{"StockholdersEquity": "80", prefTag: "0", "Assets": "110",
+		"Liabilities": "25", totalTag: "85", "MinorityInterest": "5"})
+	check(t, parse(t, f, nil), map[string]string{"book": "80", "minority": "5", "preferred": "0"})
+}
+
+func TestPartialComponentsConstrainTotals(t *testing.T) {
+	for _, tc := range []struct{ input, total, first, second string }{
+		{"debt", "LongTermDebt", "LongTermDebtCurrent", "LongTermDebtNoncurrent"},
+		{"intangibles", "IntangibleAssetsNetIncludingGoodwill", "Goodwill", "IntangibleAssetsNetExcludingGoodwill"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			for _, values := range []struct{ total, a, b, want string }{
+				{"0", "20", "", ""}, {"4", "", "5", ""}, {"6", "-1", "", ""}, {"7", "", "-3", ""},
+				{"9", "6", "4", ""}, {"8", "6", "1", ""}, {"6", "6", "", "6"}, {"7", "", "3", "7"}, {"7", "6", "1", "7"},
+			} {
+				f := fixture{}
+				p := at(annualEnd)
+				f.add(p, map[string]string{"ShortTermBorrowings": "0", tc.total: values.total})
+				if values.a != "" {
+					f.add(p, map[string]string{tc.first: values.a})
+				}
+				if values.b != "" {
+					f.add(p, map[string]string{tc.second: values.b})
+				}
+				check(t, parse(t, f, nil), map[string]string{tc.input: values.want})
+			}
+			for _, component := range []string{tc.first, tc.second} {
+				f := fixture{}
+				f.add(at(annualEnd), map[string]string{"ShortTermBorrowings": "0", tc.total: "12", component: "1"})
+				f.add(at(annualEnd), map[string]string{component: "2"})
+				check(t, parse(t, f, nil), map[string]string{tc.input: ""})
+			}
+		})
+	}
+}
+
+func TestConflictingPreferredClaims(t *testing.T) {
+	for _, tag := range []string{tempTag, prefTag, "PreferredStockSharesIssued"} {
+		f := fixture{}
+		p := at(annualEnd)
+		f.add(p, map[string]string{"StockholdersEquity": "80", prefTag: "0", "PreferredStockSharesIssued": "0", tempTag: "0"})
+		f.add(p, map[string]string{tag: "3"})
+		check(t, parse(t, f, nil), map[string]string{"book": "", "preferred": ""})
+	}
+	f := fixture{}
+	f.add(at(annualEnd), map[string]string{"StockholdersEquity": "80", prefTag: "0", "PreferredStockSharesIssued": "7"})
+	check(t, parse(t, f, nil), map[string]string{"book": "", "preferred": ""})
+}
+
+func TestPreferredClaimsDuringTrailingPeriod(t *testing.T) {
+	for _, tc := range []struct {
+		tag      string
+		interval period
+		v, want  string
+	}{
+		{"PreferredStockDividendsAndOtherAdjustments", period{"2025-01-01", "2025-03-31"}, "2", ""},
+		{"PreferredStockDividendsAndOtherAdjustments", period{"2025-01-01", "2025-06-30"}, "-2", ""},
+		{prefTag, at("2025-03-31"), "3", ""},
+		{"PreferredStockSharesIssued", at("2025-09-30"), "3", ""},
+		{tempTag, at("2025-06-30"), "1", ""},
+		{prefTag, at("2025-06-30"), "0", "10"},
+		{"PreferredStockDividendsAndOtherAdjustments", fy24, "9", "10"},
+		{"PreferredStockDividendsAndOtherAdjustments", fy25, "2", "8"},
+	} {
+		f := fixture{}
+		f.add(at(fy24.end), map[string]string{prefTag: "0"})
+		f.add(at(annualEnd), map[string]string{prefTag: "0"})
+		f.add(fy25, map[string]string{"NetIncomeLoss": "10"})
+		f.add(tc.interval, map[string]string{tc.tag: tc.v})
+		s := parse(t, f, nil)
+		check(t, s, map[string]string{"earnings": tc.want, "preferred": "0", "open_preferred": "0"})
+		if tc.want == "" && !slices.Contains(s.Warnings, "Incomplete preferred adjustments during trailing year") {
+			t.Fatal(tc, s.Warnings)
+		}
+		f.add(fy25, map[string]string{commonTag: "6"})
+		check(t, parse(t, f, nil), map[string]string{"earnings": "6"})
+	}
 }
 
 func TestAmendmentAndRepeatedFacts(t *testing.T) {

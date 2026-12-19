@@ -6,6 +6,17 @@ import (
 	"github.com/jsirianni/market/internal/domain"
 )
 
+const (
+	preferredOutstanding = "PreferredStockSharesOutstanding"
+	preferredIssued      = "PreferredStockSharesIssued"
+	temporaryEquity      = "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests"
+	preferredAdjustments = "PreferredStockDividendsAndOtherAdjustments"
+	totalEquity          = "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
+	capitalPurchases     = "PaymentsToAcquirePropertyPlantAndEquipment"
+	interestExpense      = "InterestExpense"
+	depreciationExpense  = "DepreciationDepletionAndAmortization"
+)
+
 func (idx *index) populate(s *domain.Stock) {
 	c := idx.calendar()
 	annual := c.annual(s.End)
@@ -24,12 +35,12 @@ func (idx *index) populate(s *domain.Stock) {
 	ints := idx.reconcile(at(s.End), "IntangibleAssetsNetIncludingGoodwill", "Goodwill", "IntangibleAssetsNetExcludingGoodwill")
 	idx.put(s, "intangibles", ints)
 	for key, tag := range map[string]string{
-		"cfo": "NetCashProvidedByUsedInOperatingActivities", "capex": "PaymentsToAcquirePropertyPlantAndEquipment",
+		"cfo": "NetCashProvidedByUsedInOperatingActivities", "capex": capitalPurchases,
 		"profit": "ProfitLoss", "tax": "IncomeTaxExpenseBenefit", "operating": "OperatingIncomeLoss",
-		"interest": "InterestExpense", "da": "DepreciationDepletionAndAmortization",
+		"interest": interestExpense, "da": depreciationExpense,
 	} {
 		v := idx.flow(t, tag)
-		if key == "interest" || key == "da" || key == "capex" {
+		if nonnegativeFlow(tag) {
 			v = idx.nonnegative(v, key)
 			// A negative component can turn into a positive trailing value
 			// when subtracted as prior YTD. Reject the source sign as well.
@@ -49,11 +60,11 @@ func (idx *index) populate(s *domain.Stock) {
 	e := idx.flow(t, "NetIncomeLossAvailableToCommonStockholdersBasic")
 	if e.n == nil && !idx.hasConflict("NetIncomeLossAvailableToCommonStockholdersBasic", t.opening) {
 		parent := idx.flow(t, "NetIncomeLoss")
-		adjustment := idx.flow(t, "PreferredStockDividendsAndOtherAdjustments")
+		adjustment := idx.flow(t, preferredAdjustments)
 		if adjustment.n != nil {
 			e = parent.minus(adjustment)
 		} else if s.Inputs["preferred"] == "0" && s.Inputs["open_preferred"] == "0" &&
-			!idx.hasConflict("PreferredStockDividendsAndOtherAdjustments", t.opening) {
+			!idx.interimClaims(t.opening) {
 			e = parent
 			e.src = slices.Concat(e.src, s.Sources["preferred"], s.Sources["open_preferred"])
 		}
@@ -67,6 +78,34 @@ func (idx *index) populate(s *domain.Stock) {
 			idx.put(s, "assets_2", idx.nonnegative(idx.get(at(before(prior.start)), "Assets"), "assets"))
 		}
 	}
+}
+
+func nonnegativeFlow(tag string) bool {
+	return tag == capitalPurchases || tag == interestExpense || tag == depreciationExpense
+}
+
+// A missing observation cannot establish zero. Use this check only to detect
+// evidence against a separately established zero balance.
+func contradictsZero(entries map[string]entry, tags ...string) bool {
+	for _, tag := range tags {
+		if e, ok := entries[tag]; ok && (e.conflict || decimal(e.fact.Value).Sign() != 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// A preferred issue may have been redeemed before year end. An incomplete
+// series of adjustments cannot tell us the total available to common holders.
+func (idx *index) interimClaims(since string) bool {
+	for p, entries := range idx.rows {
+		if p.end > since && p.end <= idx.end && contradictsZero(entries,
+			preferredOutstanding, preferredIssued, temporaryEquity, preferredAdjustments) {
+			idx.notes["Incomplete preferred adjustments during trailing year"] = true
+			return true
+		}
+	}
+	return false
 }
 
 func (idx *index) hasConflict(tag, since string) bool {
@@ -89,7 +128,18 @@ func (idx *index) nonnegative(v value, label string) value {
 // reconcile accepts a reported total or both disjoint components, never their sum.
 func (idx *index) reconcile(p period, total, first, second string) value {
 	direct := idx.get(p, total)
-	parts := idx.nonnegative(idx.get(p, first), first).plus(idx.nonnegative(idx.get(p, second), second))
+	a, b := idx.get(p, first), idx.get(p, second)
+	// Each component is a lower bound even if its counterpart is absent.
+	for _, v := range []value{a, b} {
+		if v.n != nil && (v.n.Sign() < 0 || direct.n != nil && v.n.Cmp(direct.n) > 0) {
+			idx.notes["Inconsistent component for "+total+" on "+p.end] = true
+			return value{}
+		}
+	}
+	if idx.rows[p][first].conflict || idx.rows[p][second].conflict {
+		return value{}
+	}
+	parts := a.plus(b)
 	if direct.n == nil {
 		if idx.rows[p][total].conflict {
 			return value{}
@@ -114,24 +164,30 @@ func (idx *index) capital(s *domain.Stock, p period, prefix string) {
 
 	parent := idx.get(p, "StockholdersEquity")
 	minority := idx.get(p, "MinorityInterest")
-	total := idx.get(p, "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest")
+	implied := idx.get(p, totalEquity).minus(parent)
 	residual := idx.get(p, "Assets").minus(idx.get(p, "Liabilities")).minus(parent)
-	if minority.n == nil && !idx.rows[p]["MinorityInterest"].conflict {
-		if total.n != nil {
-			minority = total.minus(parent)
+	entries := idx.rows[p]
+	if minority.n == nil {
+		if implied.n != nil {
+			minority = implied
 		} else if residual.n != nil && residual.n.Sign() == 0 {
 			minority = residual
 		}
 	}
-	if residual.n != nil && minority.n != nil && residual.n.Cmp(minority.n) != 0 {
+	// A residual may contain temporary equity. Only exact zero can establish
+	// absence of a claim. A nonzero residual requires independent support.
+	if entries["MinorityInterest"].conflict || entries[totalEquity].conflict ||
+		entries["StockholdersEquity"].conflict || entries["Assets"].conflict || entries["Liabilities"].conflict ||
+		minority.n != nil && minority.n.Sign() < 0 ||
+		implied.n != nil && implied.n.Cmp(minority.n) != 0 ||
+		residual.n != nil && (minority.n == nil || residual.n.Cmp(minority.n) != 0) {
 		idx.notes["Unreconciled senior claims on "+p.end] = true
 		return
 	}
 	idx.put(s, prefix+"minority", minority)
 	// Par value and per-share preferences cannot establish a total claim.
-	pref := idx.get(p, "PreferredStockSharesOutstanding", "PreferredStockSharesIssued")
-	temp := idx.get(p, "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests")
-	if pref.n == nil || pref.n.Sign() != 0 || temp.n != nil && temp.n.Sign() != 0 {
+	pref := idx.get(p, preferredOutstanding, preferredIssued)
+	if pref.n == nil || contradictsZero(entries, preferredOutstanding, preferredIssued, temporaryEquity) {
 		idx.notes["Unverified preferred or temporary equity on "+p.end] = true
 		return
 	}
@@ -142,7 +198,7 @@ func (idx *index) capital(s *domain.Stock, p period, prefix string) {
 
 func (idx *index) history(s *domain.Stock, fy period, suffix string) {
 	end := at(fy.end)
-	for key, tag := range map[string]string{"assets": "Assets", "ca": "AssetsCurrent", "cl": "LiabilitiesCurrent"} {
+	for key, tag := range map[string]string{"assets": "Assets", "liabilities": "Liabilities", "ca": "AssetsCurrent", "cl": "LiabilitiesCurrent"} {
 		idx.put(s, key+suffix, idx.nonnegative(idx.get(end, tag), key))
 	}
 	idx.put(s, "ltdebt"+suffix, idx.longDebt(end))

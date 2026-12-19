@@ -33,7 +33,7 @@ const (
 // These nominal dollars and shares are independent of the CLI's demo dataset.
 // ALFA: 50 shares become 100 after a split. At $10, P/E = 10 and FCF = 80.
 // BRAV: 100 shares at $16, P/E = 16 and FCF = 160. CHAR has no CapEx.
-func financials(t *testing.T, id int, missing bool) []byte {
+func financials(t *testing.T, id int, missing bool, loss ...bool) []byte {
 	t.Helper()
 	tags := map[string]any{}
 	add := func(tag, unit string, value int, flow bool) {
@@ -62,7 +62,11 @@ func financials(t *testing.T, id int, missing bool) []byte {
 	} {
 		add(tag, "USD", value, false)
 	}
-	add("NetIncomeLossAvailableToCommonStockholdersBasic", "USD", 100, true)
+	earnings := 100
+	if len(loss) > 0 && loss[0] {
+		earnings = -1
+	}
+	add("NetIncomeLossAvailableToCommonStockholdersBasic", "USD", earnings, true)
 	add("NetCashProvidedByUsedInOperatingActivities", "USD", cfo, true)
 	if !missing && id != 3 {
 		add("PaymentsToAcquirePropertyPlantAndEquipment", "USD", 40, true)
