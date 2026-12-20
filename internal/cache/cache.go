@@ -3,6 +3,7 @@ package cache
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -111,8 +112,9 @@ func clearEntries(entries []fs.DirEntry, remove func(string) error) error {
 	return nil
 }
 
-// publish stages data inside the same directory. Only a fully synced file becomes visible.
-func (s *Store) publish(write func(io.Writer) (string, error)) error {
+// publish stages data inside the same directory. Check cancellation after
+// syncing and closing the file, just before the rename makes it visible.
+func (s *Store) publish(ctx context.Context, write func(io.Writer) (string, error)) error {
 	name := "staging-market-" + rand.Text()
 	f, err := s.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -123,7 +125,7 @@ func (s *Store) publish(write func(io.Writer) (string, error)) error {
 	if err == nil {
 		err = f.Sync()
 	}
-	return renameIfOK(s.root, name, target, errors.Join(err, f.Close()))
+	return renameIfOK(s.root, name, target, errors.Join(err, f.Close(), ctx.Err()))
 }
 
 func renameIfOK(root *os.Root, from, to string, err error) error {
@@ -133,8 +135,8 @@ func renameIfOK(root *os.Root, from, to string, err error) error {
 	return root.Rename(from, to)
 }
 
-func (s *Store) save(name string, data []byte) error {
-	return s.publish(func(w io.Writer) (string, error) {
+func (s *Store) save(ctx context.Context, name string, data []byte) error {
+	return s.publish(ctx, func(w io.Writer) (string, error) {
 		_, err := w.Write(data)
 		return name, err
 	})
@@ -161,7 +163,7 @@ func (snap Snapshot) digest() string {
 }
 
 // Publish commits the data before switching the active pointer for this scope.
-func (s *Store) Publish(stocks []domain.Stock, now time.Time, scope string) (Snapshot, error) {
+func (s *Store) Publish(ctx context.Context, stocks []domain.Stock, now time.Time, scope string) (Snapshot, error) {
 	var snap Snapshot
 	if len(stocks) == 0 || now.IsZero() {
 		return snap, errors.New("empty or mismatched snapshot")
@@ -176,7 +178,7 @@ func (s *Store) Publish(stocks []domain.Stock, now time.Time, scope string) (Sna
 		return snap, errors.New("invalid snapshot date")
 	}
 	snap.PriceDate, snap.Collected, snap.Count = stocks[0].PriceDate, now, len(stocks)
-	err := s.publish(func(w io.Writer) (string, error) {
+	err := s.publish(ctx, func(w io.Writer) (string, error) {
 		h := sha256.New()
 		if err := encode(io.MultiWriter(w, h), stocks); err != nil {
 			return "", err
@@ -202,7 +204,7 @@ func (s *Store) Publish(stocks []domain.Stock, now time.Time, scope string) (Sna
 	if err != nil {
 		return snap, err
 	}
-	if err := s.save(current(snap.Scope), b); err != nil {
+	if err := s.save(ctx, current(snap.Scope), b); err != nil {
 		return Snapshot{}, err
 	}
 	return snap, nil
@@ -287,7 +289,7 @@ func (s *Store) Current(scope string) (Snapshot, error) {
 }
 
 // SaveRun writes a content-addressed record for reproducible replay.
-func (s *Store) SaveRun(r Run) (string, error) {
+func (s *Store) SaveRun(ctx context.Context, r Run) (string, error) {
 	data, err := json.Marshal(r)
 	if err != nil {
 		return "", err
@@ -306,7 +308,7 @@ func (s *Store) SaveRun(r Run) (string, error) {
 		return "", err
 	}
 	id := sum(data)
-	return id, s.save("run-"+id+".json", data)
+	return id, s.save(ctx, "run-"+id+".json", data)
 }
 
 // Replay verifies the saved policy and snapshot reference against the run ID.
@@ -325,8 +327,8 @@ func (s *Store) Replay(id string) (Run, error) {
 	return r, nil
 }
 
-// Walk keeps at most one issuer in the decoder. Callers discard output on checksum failure.
-func (s *Store) Walk(snap Snapshot, visit func(domain.Stock)) error {
+// Walk keeps at most one issuer in the decoder. Callers discard partial output on error.
+func (s *Store) Walk(ctx context.Context, snap Snapshot, visit func(domain.Stock)) error {
 	if !validID.MatchString(snap.ID) {
 		return errors.New("invalid snapshot ID")
 	}
@@ -339,7 +341,13 @@ func (s *Store) Walk(snap Snapshot, visit func(domain.Stock)) error {
 	scan := bufio.NewScanner(io.TeeReader(f, h))
 	scan.Buffer(make([]byte, 65536), recordLimit)
 	count := 0
-	for scan.Scan() {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !scan.Scan() {
+			break
+		}
 		var stock domain.Stock
 		if json.Unmarshal(scan.Bytes(), &stock) != nil || stock.PriceDate != snap.PriceDate {
 			return errors.New("corrupt stock record")

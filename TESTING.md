@@ -71,6 +71,7 @@ The harness builds the CLI once. To check an extracted local archive in the same
 | Authentication, throttling and outages | Access denial returns 5. Transient failures retry up to four attempts. A retry delay above the allowed budget stops immediately. Unit tests check actual delay calculations with an injected clock or wait function. |
 | Company refresh for a ticker missing from the full snapshot | A verified miss exits 3. A throttled SEC index request exits 4 with the provider diagnostic and no company output. |
 | Broken ZIP, incomplete transfer or corrupt cache | No incomplete snapshot is activated. A stale fallback returns 4 and a warning. A fresh download restores usable data. |
+| Interrupted refresh | On Unix, a process interrupt during a blocked SEC request exits 130 with empty stdout, releases the lock and leaves saved runs unchanged. Portable unit tests also cancel a fetch and interrupt a warm scan after its first record. |
 | Credential-free demos | SYNA qualifies. A lookup for SYNB succeeds and explains the rejection. |
 
 Fuzz targets exercise thresholds, configuration, Company Facts, submissions, grouped prices, splits, fiscal periods and coverage profiles. Replay any failing seed using the command printed by the Go fuzz runner.

@@ -21,7 +21,8 @@ import (
 type app struct {
 	get     func(string) string
 	clock   func() time.Time
-	save    func(*cache.Store, cache.Run) (string, error)
+	walk    func(*cache.Store, context.Context, cache.Snapshot, func(domain.Stock)) error
+	save    func(*cache.Store, context.Context, cache.Run) (string, error)
 	clear   func(*cache.Store) error
 	marshal func(any) ([]byte, error)
 	fetch   func(context.Context, provider.Config, string) ([]domain.Stock, error)
@@ -33,7 +34,11 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer) int {
 }
 
 func defaultApp() app {
-	return app{get: os.Getenv, clock: time.Now, fetch: provider.Fetch, save: (*cache.Store).SaveRun, clear: (*cache.Store).Clear, marshal: json.Marshal}
+	return app{
+		get: os.Getenv, clock: time.Now, fetch: provider.Fetch,
+		walk: (*cache.Store).Walk, save: (*cache.Store).SaveRun,
+		clear: (*cache.Store).Clear, marshal: json.Marshal,
+	}
 }
 
 func (a app) run(ctx context.Context, args []string, out, stderr io.Writer) int {
@@ -152,7 +157,7 @@ func (a app) execute(ctx context.Context, o options) (string, int, error) {
 		if o.run == "" && o.ticker != "" && r.Scope == "" {
 			q.ExactOnly = store.RequiresExact(o.ticker, r.Collected)
 		}
-		if err := store.Walk(r.Snapshot, q.Add); err != nil {
+		if err := a.walk(store, ctx, r.Snapshot, q.Add); err != nil {
 			return "", 4, fmt.Errorf("cache read failed, use --refresh: %w", err)
 		}
 		if o.cmd == "refresh" {
@@ -167,7 +172,10 @@ func (a app) execute(ctx context.Context, o options) (string, int, error) {
 		return "", 3, provider.ErrUnknown
 	}
 	if store != nil && o.run == "" {
-		id, err := a.save(store, r.Run)
+		if err := ctx.Err(); err != nil {
+			return "", 130, err
+		}
+		id, err := a.save(store, ctx, r.Run)
 		if err != nil {
 			return "", 1, err
 		}
@@ -228,6 +236,9 @@ func (a app) snapshot(ctx context.Context, cfg provider.Config, store *cache.Sto
 	}
 	defer store.Unlock()
 	stocks, e := a.fetch(ctx, cfg, o.ticker)
+	if err := ctx.Err(); err != nil {
+		return empty, 130, err
+	}
 	if e != nil {
 		if errors.Is(e, provider.ErrStorage) {
 			return empty, 1, e
@@ -243,10 +254,7 @@ func (a app) snapshot(ctx context.Context, cfg provider.Config, store *cache.Sto
 		}
 		return empty, 4, e
 	}
-	if err := ctx.Err(); err != nil {
-		return empty, 130, err
-	}
-	snap, e := store.Publish(stocks, cfg.Now, o.ticker)
+	snap, e := store.Publish(ctx, stocks, cfg.Now, o.ticker)
 	if e != nil {
 		return empty, 1, e
 	}

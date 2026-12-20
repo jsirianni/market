@@ -2,6 +2,7 @@ package cache
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -39,7 +40,7 @@ func handle(t *testing.T, dir string) *Store {
 
 func publish(t *testing.T, s *Store) Snapshot {
 	t.Helper()
-	snap, err := s.Publish(data(), moment, "")
+	snap, err := s.Publish(t.Context(), data(), moment, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,21 +58,21 @@ func TestReplayPreservesInputAndPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := Run{Snapshot: first, Policy: policy}
-	id, err := s.SaveRun(run)
+	id, err := s.SaveRun(t.Context(), run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := s.SaveRun(run)
+	again, err := s.SaveRun(t.Context(), run)
 	if err != nil || again != id {
 		t.Fatal(again, err)
 	}
 	modified := data()
 	modified[0].Price = "30"
-	second, err := s.Publish(modified, moment.Add(time.Hour), "")
+	second, err := s.Publish(t.Context(), modified, moment.Add(time.Hour), "")
 	if err != nil || second.ID == first.ID {
 		t.Fatal(second, err)
 	}
-	single, err := s.Publish(modified[1:], moment, "TWO.B")
+	single, err := s.Publish(t.Context(), modified[1:], moment, "TWO.B")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,8 +87,31 @@ func TestReplayPreservesInputAndPolicy(t *testing.T) {
 		t.Fatal(saved, err)
 	}
 	var stocks []domain.Stock
-	if err := s.Walk(saved.Snapshot, func(row domain.Stock) { stocks = append(stocks, row) }); err != nil || !reflect.DeepEqual(data(), stocks) {
+	if err := s.Walk(t.Context(), saved.Snapshot, func(row domain.Stock) { stocks = append(stocks, row) }); err != nil || !reflect.DeepEqual(data(), stocks) {
 		t.Fatal(stocks, err)
+	}
+}
+
+func TestInterruptedWalkAndSave(t *testing.T) {
+	s := handle(t, t.TempDir())
+	snap := publish(t, s)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	visited := 0
+	err := s.Walk(ctx, snap, func(domain.Stock) {
+		visited++
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) || visited != 1 {
+		t.Fatal(visited, err)
+	}
+	if _, err := s.SaveRun(ctx, Run{Snapshot: snap}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	for _, pattern := range []string{"run-*", "staging-*", "refresh.lock"} {
+		if files, err := fs.Glob(s.root.FS(), pattern); err != nil || len(files) != 0 {
+			t.Fatal(pattern, files, err)
+		}
 	}
 }
 
@@ -95,7 +119,7 @@ func TestCompanyScopeCase(t *testing.T) {
 	s := handle(t, t.TempDir())
 	row := data()[0]
 	row.Ticker, row.UniqueTicker = "ABCp-D", true
-	mixed, err := s.Publish([]domain.Stock{row}, moment, "abcp.d")
+	mixed, err := s.Publish(t.Context(), []domain.Stock{row}, moment, "abcp.d")
 	if err != nil || mixed.Scope != "ABCp.D" {
 		t.Fatal(mixed, err)
 	}
@@ -104,20 +128,20 @@ func TestCompanyScopeCase(t *testing.T) {
 			t.Fatal(name, snap, err)
 		}
 	}
-	id, err := s.SaveRun(Run{Snapshot: mixed})
+	id, err := s.SaveRun(t.Context(), Run{Snapshot: mixed})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A subsequent SEC index reports a collision. Both singles must be
 	// independently retrievable and the previous fallback must disappear.
 	row.UniqueTicker = false
-	mixed, err = s.Publish([]domain.Stock{row}, moment, "ABCp.D")
+	mixed, err = s.Publish(t.Context(), []domain.Stock{row}, moment, "ABCp.D")
 	if err != nil {
 		t.Fatal(err)
 	}
 	other := data()[1]
 	other.Ticker = "ABCP.D"
-	upper, err := s.Publish([]domain.Stock{other}, moment, "ABCP-D")
+	upper, err := s.Publish(t.Context(), []domain.Stock{other}, moment, "ABCP-D")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +165,7 @@ func TestCompanyScopeCase(t *testing.T) {
 		t.Fatal(err)
 	}
 	for before, after := range map[string]string{mixed.digest(): upper.digest(), `"count":1`: `"count":1,"unique_ticker":true`} {
-		if err := s.save(name, bytes.ReplaceAll(raw, []byte(before), []byte(after))); err != nil {
+		if err := s.save(t.Context(), name, bytes.ReplaceAll(raw, []byte(before), []byte(after))); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.Current(mixed.Scope); err == nil {
@@ -158,23 +182,23 @@ func TestScopeValidation(t *testing.T) {
 		{{Ticker: "ONE", PriceDate: session}, {Ticker: "ONE", PriceDate: session}},
 		{{Ticker: "ONE", PriceDate: session}, {Ticker: "TWO", PriceDate: "2026-05-14"}},
 	} {
-		if _, err := s.Publish(rows, moment, ""); err == nil {
+		if _, err := s.Publish(t.Context(), rows, moment, ""); err == nil {
 			t.Fatal("invalid stocks accepted")
 		}
 	}
-	if _, err := s.Publish(data()[:1], moment, "TWO"); err == nil {
+	if _, err := s.Publish(t.Context(), data()[:1], moment, "TWO"); err == nil {
 		t.Fatal("scope mismatch")
 	}
 	oversized := data()
 	oversized[1].Name = strings.Repeat("x", recordLimit)
-	if _, err := s.Publish(oversized, moment, ""); err == nil {
+	if _, err := s.Publish(t.Context(), oversized, moment, ""); err == nil {
 		t.Fatal("oversized record would produce unreadable snapshot")
 	}
 	outOfRange := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
-	if _, err := s.Publish(data(), outOfRange, ""); err == nil {
+	if _, err := s.Publish(t.Context(), data(), outOfRange, ""); err == nil {
 		t.Fatal("invalid time")
 	}
-	if _, err := s.SaveRun(Run{Collected: outOfRange}); err == nil {
+	if _, err := s.SaveRun(t.Context(), Run{Collected: outOfRange}); err == nil {
 		t.Fatal("invalid time")
 	}
 	if after, err := s.Current(""); err != nil || after != snap {
@@ -187,7 +211,7 @@ func TestCacheCorruption(t *testing.T) {
 	snap := publish(t, s)
 	ignore := func(domain.Stock) {}
 	path := "snapshot-" + snap.ID + ".json"
-	if err := s.Walk(Snapshot{ID: "../other"}, ignore); err == nil {
+	if err := s.Walk(t.Context(), Snapshot{ID: "../other"}, ignore); err == nil {
 		t.Fatal("accepted invalid filename")
 	}
 	for _, replacement := range []string{
@@ -195,17 +219,17 @@ func TestCacheCorruption(t *testing.T) {
 		`{"ticker":"ONE","price_date":"2026-05-14"}` + "\n",
 		`{"ticker":"ONE","price_date":"2026-05-15"}` + "\n" + `{"ticker":"TWO","price_date":"2026-05-15"}` + "\n",
 	} {
-		if err := s.save(path, []byte(replacement)); err != nil {
+		if err := s.save(t.Context(), path, []byte(replacement)); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Walk(snap, ignore); err == nil {
+		if err := s.Walk(t.Context(), snap, ignore); err == nil {
 			t.Fatal("damaged snapshot accepted")
 		}
 	}
 	if err := s.root.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Walk(snap, ignore); !errors.Is(err, fs.ErrNotExist) {
+	if err := s.Walk(t.Context(), snap, ignore); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"../manifest", strings.Repeat("f", 64)} {
@@ -214,11 +238,11 @@ func TestCacheCorruption(t *testing.T) {
 		}
 	}
 	snap = publish(t, s)
-	id, err := s.SaveRun(Run{Snapshot: snap})
+	id, err := s.SaveRun(t.Context(), Run{Snapshot: snap})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.save("run-"+id+".json", []byte("{}")); err != nil {
+	if err = s.save(t.Context(), "run-"+id+".json", []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.Replay(id); err == nil {
@@ -229,7 +253,7 @@ func TestCacheCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, b := range [][]byte{[]byte("{"), bytes.ReplaceAll(raw, []byte("2026-05-16"), []byte("2026-05-17")), make([]byte, (1<<20)+1)} {
-		if err := s.save(current(""), b); err != nil {
+		if err := s.save(t.Context(), current(""), b); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.Current(""); err == nil {
@@ -244,7 +268,7 @@ func TestExclusiveOwnership(t *testing.T) {
 	if err := a.Lock(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.SaveRun(Run{}); err == nil {
+	if _, err := b.SaveRun(t.Context(), Run{}); err == nil {
 		t.Fatal("saved during exclusive operation")
 	}
 	if b.Lock() == nil {
@@ -277,7 +301,7 @@ func TestClearBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap := publish(t, s)
-	id, err := s.SaveRun(Run{Snapshot: snap})
+	id, err := s.SaveRun(t.Context(), Run{Snapshot: snap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,10 +323,10 @@ func TestClearBoundaries(t *testing.T) {
 	if err := s.Clear(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SaveRun(Run{}); err == nil {
+	if _, err := s.SaveRun(t.Context(), Run{}); err == nil {
 		t.Fatal("saved invalid ID")
 	}
-	if _, err := s.SaveRun(Run{Snapshot: snap}); err == nil {
+	if _, err := s.SaveRun(t.Context(), Run{Snapshot: snap}); err == nil {
 		t.Fatal("saved stale reference after clear")
 	}
 	for _, keep := range []string{"user.json", "snapshot-abc.json", "staging-123", "staging-market-333", "refresh.lock"} {
@@ -341,14 +365,24 @@ func TestAtomicFailures(t *testing.T) {
 	if err := encode(failingWriter{full}, data()); !errors.Is(err, full) {
 		t.Fatal(err)
 	}
-	err := s.publish(func(w io.Writer) (string, error) {
+	err := s.publish(t.Context(), func(w io.Writer) (string, error) {
 		_, e := io.WriteString(w, "partial")
 		return current(""), errors.Join(full, e)
 	})
 	if !errors.Is(err, full) {
 		t.Fatal(err)
 	}
-	if err = s.publish(func(w io.Writer) (string, error) { return current(""), w.(*os.File).Close() }); err == nil {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = s.publish(ctx, func(w io.Writer) (string, error) {
+		_, e := io.WriteString(w, "interrupted")
+		cancel()
+		return current(""), e
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err = s.publish(t.Context(), func(w io.Writer) (string, error) { return current(""), w.(*os.File).Close() }); err == nil {
 		t.Fatal("ignored failed sync")
 	}
 	if got, err := s.Current(""); err != nil || got != snap {
@@ -357,7 +391,7 @@ func TestAtomicFailures(t *testing.T) {
 	if err := s.root.Mkdir(current("ONE"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Publish(data()[:1], moment, "ONE"); err == nil {
+	if _, err := s.Publish(t.Context(), data()[:1], moment, "ONE"); err == nil {
 		t.Fatal("failed rename not propagated")
 	}
 	entries, err := fs.ReadDir(s.root.FS(), ".")
@@ -370,7 +404,7 @@ func TestAtomicFailures(t *testing.T) {
 		}
 	}
 	s.Close()
-	if _, err := s.Publish(data(), moment, ""); err == nil {
+	if _, err := s.Publish(t.Context(), data(), moment, ""); err == nil {
 		t.Fatal("publishing through closed cache")
 	}
 }
