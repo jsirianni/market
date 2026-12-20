@@ -47,20 +47,25 @@ func securities(b []byte, ticker string) ([]security, error) {
 		return nil, errors.New("invalid SEC ticker index")
 	}
 	var rows []security
+	var match domain.TickerMatch
+	var selected security
 	byTicker := map[string]int{}
 	for _, line := range in.Data {
 		var s security
 		var number json.Number
 		if len(line) != 4 || json.Unmarshal(line[0], &number) != nil || json.Unmarshal(line[1], &s.Name) != nil ||
 			json.Unmarshal(line[2], &s.Ticker) != nil || json.Unmarshal(line[3], &s.exchange) != nil ||
-			!securityName.MatchString(s.Ticker) || cik(number.String()) == "" || len(s.Name) > 1024 {
+			!domain.ValidTicker(s.Ticker) || cik(number.String()) == "" || len(s.Name) > 1024 {
 			return nil, errors.New("invalid SEC ticker record")
 		}
 		s.CIK = cik(number.String())
-		key := symbol(s.Ticker)
-		if ticker != "" && key != symbol(ticker) {
+		if ticker != "" {
+			if match.Add(ticker, s.Ticker) {
+				selected = s
+			}
 			continue
 		}
+		key := domain.Symbol(s.Ticker)
 		if i, ok := byTicker[key]; ok {
 			rows[i].Excluded = "ambiguous ticker"
 			continue
@@ -68,8 +73,12 @@ func securities(b []byte, ticker string) ([]security, error) {
 		byTicker[key] = len(rows)
 		rows = append(rows, s)
 	}
-	if ticker != "" && (len(rows) != 1 || rows[0].Excluded != "") {
-		return nil, ErrUnknown
+	if ticker != "" {
+		if !match.Found() {
+			return nil, ErrUnknown
+		}
+		selected.UniqueTicker = match.Unique()
+		return []security{selected}, nil
 	}
 	return rows, nil
 }

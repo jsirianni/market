@@ -3,6 +3,10 @@ package domain
 
 // Stock represents one listing and its dated normalized inputs.
 type Stock struct {
+	// UniqueTicker is set by a single-company import after checking the full
+	// SEC index. The cache records it in the scope of the saved snapshot.
+	UniqueTicker bool `json:"-"`
+
 	Ticker    string            `json:"ticker"`
 	Name      string            `json:"name"`
 	CIK       string            `json:"cik"`

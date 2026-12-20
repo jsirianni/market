@@ -160,6 +160,26 @@ func TestFetchErrors(t *testing.T) {
 	}
 }
 
+func TestMixedCaseSecurities(t *testing.T) {
+	index := strings.Replace(validIndex, "ONE", "ABCpD", 1)
+	for _, ticker := range []string{"ABCpD", "abcpd"} {
+		rows, err := securities([]byte(index), ticker)
+		if err != nil || len(rows) != 1 || rows[0].CIK != id || rows[0].Ticker != "ABCpD" || !rows[0].UniqueTicker {
+			t.Fatalf("%s: %v, %v", ticker, rows, err)
+		}
+	}
+	index = strings.Replace(index, "TWO", "ABCPD", 1)
+	for ticker, cik := range map[string]string{"ABCpD": id, "ABCPD": "0000000002"} {
+		rows, err := securities([]byte(index), ticker)
+		if err != nil || len(rows) != 1 || rows[0].CIK != cik || rows[0].UniqueTicker {
+			t.Fatalf("%s: %v, %v", ticker, rows, err)
+		}
+	}
+	if _, err := securities([]byte(index), "abcpd"); !errors.Is(err, ErrUnknown) {
+		t.Fatal("ambiguous match", err)
+	}
+}
+
 func TestSecurityTypes(t *testing.T) {
 	rows, err := securities([]byte(validIndex), "ONE")
 	if err != nil {
@@ -216,8 +236,12 @@ func TestSecurityTypes(t *testing.T) {
 			t.Fatal(i)
 		}
 	}
-	if _, err := securities([]byte(strings.Replace(validIndex, "TWO", "ONE", 1)), "ONE"); !errors.Is(err, ErrUnknown) {
+	duplicate := []byte(strings.Replace(validIndex, "TWO", "ONE", 1))
+	if _, err := securities(duplicate, "ONE"); !errors.Is(err, ErrUnknown) {
 		t.Fatal(err)
+	}
+	if rows, err := securities(duplicate, ""); err != nil || len(rows) != 1 || rows[0].Excluded != "ambiguous ticker" {
+		t.Fatal("full index lost a duplicate", rows, err)
 	}
 	if _, err := securities([]byte(strings.Replace(validIndex, "TWO", "!", 1)), ""); err == nil {
 		t.Fatal("bad ticker")

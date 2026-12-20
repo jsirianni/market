@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/jsirianni/market/internal/config"
+	"github.com/jsirianni/market/internal/domain"
 )
 
 const help = `market — private US equity research
@@ -40,8 +40,6 @@ type options struct {
 	policy                   config.Policy
 }
 
-var tickerPattern = regexp.MustCompile(`^[A-Z0-9][A-Z0-9.-]{0,30}$`)
-
 func parse(args []string, get func(string) string) (options, error) {
 	o := options{format: "table"}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
@@ -61,10 +59,10 @@ func parse(args []string, get func(string) string) (options, error) {
 		o.refresh = o.cmd == "refresh"
 		return o, nil
 	case "company":
-		if len(args) == 0 || !tickerPattern.MatchString(strings.ToUpper(args[0])) {
+		if len(args) == 0 || !domain.ValidTickerQuery(args[0]) {
 			return o, errors.New("company requires a ticker")
 		}
-		o.ticker, args = strings.ReplaceAll(strings.ToUpper(args[0]), "-", "."), args[1:]
+		o.ticker, args = domain.Symbol(args[0]), args[1:]
 	case "screen":
 	default:
 		return o, fmt.Errorf("unknown command %q", o.cmd)

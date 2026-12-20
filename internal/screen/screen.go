@@ -252,17 +252,27 @@ func compare(a, b Result) int {
 
 // Query retains at most two batches of candidates during a streaming scan.
 type Query struct {
-	Policy config.Policy
-	Ticker string
-	Rows   []Result
-	Counts Counts
+	Policy    config.Policy
+	Ticker    string
+	ExactOnly bool
+	Rows      []Result
+	Counts    Counts
+	match     domain.TickerMatch
+	company   domain.Stock
 }
 
 // Add incorporates one security into a bounded ranking.
 func (q *Query) Add(s domain.Stock) {
-	if q.Ticker != "" && (s.Excluded == "ambiguous ticker" || strings.ReplaceAll(s.Ticker, "-", ".") != strings.ReplaceAll(q.Ticker, "-", ".")) {
+	if q.Ticker != "" {
+		if q.match.Add(q.Ticker, s.Ticker) {
+			q.company = s
+		}
 		return
 	}
+	q.evaluate(s)
+}
+
+func (q *Query) evaluate(s domain.Stock) {
 	c := &q.Counts
 	if c.Reasons == nil {
 		c.Reasons = map[string]int{}
@@ -303,6 +313,10 @@ func (q *Query) trim() {
 
 // Finish finalizes the ranking and includes counts for rows beyond the limit.
 func (q *Query) Finish() ([]Result, Counts) {
+	if q.match.Found() && q.company.Excluded != "ambiguous ticker" && q.Counts.Universe == 0 &&
+		(!q.ExactOnly || domain.Symbol(q.Ticker) == domain.Symbol(q.company.Ticker)) {
+		q.evaluate(q.company)
+	}
 	q.Counts.Evaluated = q.Counts.Universe - q.Counts.Excluded
 	if q.Ticker == "" {
 		q.trim()

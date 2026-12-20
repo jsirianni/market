@@ -3,6 +3,7 @@ package screen
 import (
 	"github.com/jsirianni/market/internal/config"
 	"github.com/jsirianni/market/internal/demo"
+	"github.com/jsirianni/market/internal/domain"
 	"github.com/jsirianni/market/internal/metrics"
 	"math/big"
 	"testing"
@@ -163,6 +164,36 @@ func BenchmarkScreen(b *testing.B) {
 			q.Add(s)
 		}
 		q.Finish()
+	}
+}
+
+func TestCompanySelectsOneIssuer(t *testing.T) {
+	mixed, upper := demo.Stocks()[0], demo.Stocks()[1]
+	mixed.Ticker, mixed.Excluded = "ABCpD", "unsupported security type PFD"
+	upper.Ticker = "ABCPD"
+	for _, tc := range []struct {
+		query    string
+		universe []domain.Stock
+		want     string
+	}{
+		{"ABCpD", []domain.Stock{upper, mixed}, mixed.CIK},
+		{"ABCPD", []domain.Stock{mixed, upper}, upper.CIK},
+		{"abcpd", []domain.Stock{mixed, upper}, ""},
+		{"ABCpD", []domain.Stock{mixed}, mixed.CIK},
+		{"abcpd", []domain.Stock{mixed}, mixed.CIK},
+	} {
+		q := Query{Policy: policy(t, nil), Ticker: tc.query}
+		for _, stock := range tc.universe {
+			q.Add(stock)
+		}
+		rows, counts := q.Finish()
+		if tc.want == "" {
+			if len(rows) != 0 || counts.Universe != 0 {
+				t.Error("ambiguous fallback matched", tc.query, rows)
+			}
+		} else if len(rows) != 1 || rows[0].Stock.CIK != tc.want || counts.Universe != 1 {
+			t.Error("wrong issuer", tc.query, rows, counts)
+		}
 	}
 }
 
