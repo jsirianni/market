@@ -47,7 +47,9 @@ Use the most recent eligible observation from `CommonStockSharesOutstanding` or 
 
 Multiply the observed count by each exact `split_to / split_from` after the observation through the price date. For example, 500 shares before a two-for-one split followed by a one-for-five reverse split become 200 shares. A split on the observation date is already reflected in that observation.
 
-Reject unverified histories, nonpositive counts or ratios, duplicate event dates, observations outside the 550-day history and events between observation and filing that could already be reflected in restated counts. After adjustment, conflicting counts on one date or counts differing by a factor of 100 or more prevent valuation. A difference of at least 1.25 times across dates triggers a warning. The provider layer separately withholds share counts when it cannot establish a single common class.
+Compare the latest count with every comparable observation from either tag in the verified 550-day history, including earlier observations of the same tag. Resolve amendments first, then adjust each count to the price date. After adjustment, conflicting counts on one date or a difference of 100 times or more from the latest count prevent valuation. A smaller difference of at least 1.25 times triggers a warning and retains the latest count.
+
+An observation cannot be aligned if the split history is unverified, a count or ratio is nonpositive, or split dates are duplicated after the observation. A split after the observation but on or before its filing date could already be reflected in a restated count. Skip such an uncertain older observation in comparisons. If the latest observation cannot be aligned, withhold valuation. The provider layer separately withholds share counts when it cannot establish a single common class.
 
 ## Validation boundary
 

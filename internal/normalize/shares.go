@@ -17,45 +17,63 @@ func (idx *index) shares(priceDate string, history []domain.Split) value {
 	}
 	events := slices.Clone(history)
 	slices.SortFunc(events, func(a, b domain.Split) int { return strings.Compare(a.Date, b.Date) })
-	latest := ""
-	var observations []value
-	for _, tag := range []string{"EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"} {
-		var end string
-		for p, entries := range idx.rows {
-			if _, ok := entries[tag]; ok {
-				end = max(end, p.end)
-			}
-		}
-		if end == "" || days(end, priceDate) > 550 {
-			continue
-		}
-		latest = max(latest, end)
-		observations = append(observations, idx.align(idx.get(at(end), tag), events, priceDate))
-	}
+	const conflict = "Conflicting or mis-scaled share counts"
 	var selected value
-	for _, v := range observations {
-		if v.n == nil {
-			return value{}
+	var latest, latestInvalid string
+	var disagreement bool
+	var counts []*big.Rat
+	for p, entries := range idx.rows {
+		var count value
+		for _, tag := range []string{"EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"} {
+			if _, ok := entries[tag]; !ok || days(p.end, priceDate) > 550 {
+				continue
+			}
+			v := idx.align(idx.get(p, tag), events, priceDate)
+			if v.n == nil {
+				latestInvalid = max(latestInvalid, p.end)
+				continue
+			}
+			if count.n != nil && count.n.Cmp(v.n) != 0 {
+				disagreement = true
+			}
+			count = v
 		}
-		if v.src[0].End == latest {
-			selected = v
-		}
-	}
-	for _, v := range observations {
-		if selected.n.Cmp(v.n) == 0 {
+		if count.n == nil {
 			continue
 		}
-		ratio := new(big.Rat).Quo(selected.n, v.n)
+		counts = append(counts, count.n)
+		if p.end > latest {
+			latest, selected = p.end, count
+		}
+	}
+	if disagreement {
+		idx.notes[conflict] = true
+		return value{}
+	}
+	// An older restatement may already include a split. Omit it from
+	// comparisons, but never fall back from an invalid latest observation.
+	if latest <= latestInvalid {
+		return value{}
+	}
+	material := false
+	for _, n := range counts {
+		if selected.n.Cmp(n) == 0 {
+			continue
+		}
+		ratio := new(big.Rat).Quo(selected.n, n)
 		if ratio.Cmp(big.NewRat(1, 1)) < 0 {
 			ratio.Inv(ratio)
 		}
-		if v.src[0].End == latest || ratio.Cmp(big.NewRat(100, 1)) >= 0 {
-			idx.notes["Conflicting or mis-scaled share counts"] = true
+		if ratio.Cmp(big.NewRat(100, 1)) >= 0 {
+			idx.notes[conflict] = true
 			return value{}
 		}
 		if ratio.Cmp(big.NewRat(5, 4)) >= 0 {
-			idx.notes["Material change in shares outstanding"] = true
+			material = true
 		}
+	}
+	if material {
+		idx.notes["Material change in shares outstanding"] = true
 	}
 	return selected
 }
