@@ -291,6 +291,59 @@ func TestAmendmentAndRepeatedFacts(t *testing.T) {
 	check(t, parse(t, f, nil), map[string]string{"earnings": "", "debt": "", "cfo": "20"})
 }
 
+func TestAnnualFormEvidence(t *testing.T) {
+	annual := row{Start: fy25.start, End: fy25.end, Filed: "2026-02-01", Form: "10-K", Accn: "K", Val: []byte("50")}
+	quarterly := annual
+	quarterly.Form, quarterly.Accn, quarterly.Val = "10-Q", "Q", []byte("51")
+	earnings := quarterly
+	earnings.Val = []byte("20")
+	amendment := annual
+	amendment.Form, amendment.Accn = "10-K/A", "Z"
+	equal := quarterly
+	equal.Val = []byte("50.0")
+	correction := amendment
+	correction.Filed, correction.Val = "2026-02-02", []byte("52")
+	interim := correction
+	interim.Form = "10-Q/A"
+
+	for _, tc := range []struct {
+		name      string
+		cashFlows []row
+		wantCFO   string
+	}{
+		{"conflict", []row{annual, quarterly}, ""},
+		{"amendment conflict", []row{amendment, quarterly}, ""},
+		{"quarterly only", []row{quarterly}, ""},
+		{"equal with earlier quarterly accession", []row{amendment, equal}, "50"},
+		{"later annual correction", []row{annual, quarterly, correction}, "52"},
+		{"later quarterly correction", []row{annual, quarterly, interim}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixture{cfoTag: tc.cashFlows, commonTag: {earnings}}
+			s := parse(t, f, nil)
+			slices.Reverse(f[cfoTag])
+			if got := parse(t, f, nil); !reflect.DeepEqual(got, s) {
+				t.Fatalf("cash-flow order changed normalization: %+v vs %+v", s, got)
+			}
+			check(t, s, map[string]string{"earnings": "", "cfo": tc.wantCFO, "cfo_0": tc.wantCFO})
+			if slices.Contains(s.Warnings, "No comparable trailing year") != (tc.wantCFO == "") {
+				t.Fatal(s.Warnings)
+			}
+			if tc.wantCFO != "" && s.Sources["cfo"][0].Form != "10-K/A" {
+				t.Fatal(s.Sources)
+			}
+		})
+	}
+
+	// Independent annual evidence establishes the year but cannot cure a conflict.
+	f := fixture{cfoTag: {annual, quarterly, annual}, commonTag: {earnings}, "ProfitLoss": {annual}}
+	s := parse(t, f, nil)
+	check(t, s, map[string]string{"profit_0": "50", "cfo": "", "cfo_0": "", "earnings": ""})
+	if !slices.Contains(s.Warnings, "Conflicting "+cfoTag+" on "+annualEnd) {
+		t.Fatal(s.Warnings)
+	}
+}
+
 func TestInvalidIssuer(t *testing.T) {
 	for _, raw := range []string{
 		"{", "null", `{"cik":123,"facts":{}}`, `{"cik":123,"facts":{"us-gaap":{}}}{}`,

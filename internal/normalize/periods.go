@@ -1,9 +1,6 @@
 package normalize
 
-import (
-	"strings"
-	"time"
-)
+import "time"
 
 type period struct{ start, end string }
 
@@ -48,7 +45,7 @@ func (idx *index) calendar() calendar {
 			continue
 		}
 		for _, e := range entries {
-			if strings.HasPrefix(e.fact.Form, "10-K") {
+			if e.annualForm {
 				dates = append(dates, p)
 				break
 			}

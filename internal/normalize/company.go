@@ -76,8 +76,9 @@ type row struct {
 }
 
 type entry struct {
-	fact     domain.Fact
-	conflict bool
+	fact       domain.Fact
+	conflict   bool
+	annualForm bool
 }
 
 type index struct {
@@ -194,17 +195,23 @@ func (idx *index) add(spec concept, ns string, x row, price, cutoff string) {
 	if f.Filed < old.fact.Filed {
 		return
 	}
+	next := entry{fact: f, annualForm: form == "10-K"}
 	if f.Filed == old.fact.Filed {
-		if decimal(f.Value).Cmp(decimal(old.fact.Value)) != 0 {
-			old.conflict = true
-			entries[spec.tag] = old
+		if old.conflict || decimal(f.Value).Cmp(decimal(old.fact.Value)) != 0 {
+			// Keep only the date so a later filing can resolve the conflict.
+			entries[spec.tag] = entry{fact: domain.Fact{Filed: f.Filed}, conflict: true}
 			return
 		}
-		if old.conflict || f.Accn >= old.fact.Accn {
+		// Equal annual values need a 10-K source even if a 10-Q sorts first.
+		if spec.flow && p.quarters() == 4 && old.annualForm != next.annualForm {
+			if old.annualForm {
+				return
+			}
+		} else if f.Accn >= old.fact.Accn {
 			return
 		}
 	}
-	entries[spec.tag] = entry{fact: f}
+	entries[spec.tag] = next
 }
 
 type value struct {
@@ -221,6 +228,9 @@ func (idx *index) get(p period, tags ...string) value {
 		if e.conflict {
 			idx.notes["Conflicting "+tag+" on "+p.end] = true
 			break
+		}
+		if !e.annualForm && p.start != "" && p.quarters() == 4 {
+			continue
 		}
 		return value{decimal(e.fact.Value), []domain.Fact{e.fact}}
 	}
