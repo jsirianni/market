@@ -69,6 +69,7 @@ The harness builds the CLI once. To check an extracted local archive in the same
 | Ticker case and issuer identity | Fresh, warm, offline and replayed lookups keep `ABCpD` and `ABCPD` tied to their own CIKs and decisions. A request for `abcpd` fails when both symbols exist. |
 | Ranking and filters | ALFA passes at P/E 10 and 8% free cash flow yield. BRAV joins at the inclusive P/E limit of 16. CHAR lacks CapEx. An 11% yield floor produces a valid empty screen. Missing CapEx for every otherwise eligible issuer produces exit 3. |
 | Authentication, throttling and outages | Access denial returns 5. Transient failures retry up to four attempts. A retry delay above the allowed budget stops immediately. Unit tests check actual delay calculations with an injected clock or wait function. |
+| Company refresh for a ticker missing from the full snapshot | A verified miss exits 3. A throttled SEC index request exits 4 with the provider diagnostic and no company output. |
 | Broken ZIP, incomplete transfer or corrupt cache | No incomplete snapshot is activated. A stale fallback returns 4 and a warning. A fresh download restores usable data. |
 | Credential-free demos | SYNA qualifies. A lookup for SYNB succeeds and explains the rejection. |
 

@@ -68,6 +68,7 @@ func (a app) execute(ctx context.Context, o options) (string, int, error) {
 	}
 	r := report.Report{Schema: 1}
 	q := screen.Query{Policy: o.policy, Ticker: o.ticker}
+	var store *cache.Store
 	var warning error
 	if o.demo {
 		r.Snapshot = cache.Snapshot{ID: "demo-001 (synthetic)", Collected: time.Date(2026, 5, 16, 12, 0, 0, 0, time.UTC), PriceDate: "2026-05-15", Count: 3}
@@ -96,7 +97,8 @@ func (a app) execute(ctx context.Context, o options) (string, int, error) {
 			cfg.UserAgent = ""
 			scope = "fixture-v1"
 		}
-		store, err := cache.Open(filepath.Join(base, scope))
+		var err error
+		store, err = cache.Open(filepath.Join(base, scope))
 		if err != nil {
 			return "", 1, err
 		}
@@ -156,18 +158,22 @@ func (a app) execute(ctx context.Context, o options) (string, int, error) {
 		if o.cmd == "refresh" {
 			return "", 4, warning
 		}
-		if o.run == "" {
-			r.RunID, err = a.save(store, r.Run)
-			if err != nil {
-				return "", 1, err
-			}
-		}
 	}
 	r.Results, r.Counts = q.Finish()
-	code := 0
 	if r.Counts.Universe == 0 {
+		if warning != nil && !o.offline {
+			return "", 4, fmt.Errorf("%w (no usable row for %s)", warning, o.ticker)
+		}
 		return "", 3, provider.ErrUnknown
 	}
+	if store != nil && o.run == "" {
+		id, err := a.save(store, r.Run)
+		if err != nil {
+			return "", 1, err
+		}
+		r.RunID = id
+	}
+	code := 0
 	if r.Counts.Matched+r.Counts.Rejected == 0 && (o.ticker == "" || r.Counts.Insufficient != 0) {
 		code = 3
 	}
