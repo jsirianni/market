@@ -204,6 +204,62 @@ func TestRun(t *testing.T) {
 	check("cache status", 1)
 }
 
+func TestCompanyRefresh(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	a := defaultApp()
+	a.get = func(key string) string {
+		if key == "MARKET_CACHE_DIR" {
+			return dir
+		}
+		return ""
+	}
+	now := time.Date(2026, 5, 16, 15, 0, 0, 0, time.UTC)
+	a.clock = func() time.Time { return now }
+	outage := errors.New("temporary outage")
+	fetchErr := outage
+	a.fetch = func(_ context.Context, _ provider.Config, ticker string) ([]domain.Stock, error) {
+		if ticker == "" {
+			return demo.Stocks()[:2], nil
+		}
+		return nil, fetchErr
+	}
+	var out, stderr bytes.Buffer
+	if code := a.run(t.Context(), []string{"screen"}, io.Discard, &stderr); code != 0 {
+		t.Fatal(code, &stderr)
+	}
+	now = now.Add(24 * time.Hour)
+	lookup := func(ticker string, want int, message string) {
+		t.Helper()
+		out.Reset()
+		stderr.Reset()
+		args := []string{"company", ticker, "--refresh", "--format", "json"}
+		if code := a.run(t.Context(), args, &out, &stderr); code != want || !strings.Contains(stderr.String(), message) {
+			t.Fatalf("%s: code %d, stderr %q, stdout %q", ticker, code, &stderr, &out)
+		}
+	}
+	lookup("SYNB", 4, outage.Error())
+	var r report.Report
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil || r.RunID == "" || len(r.Results) != 1 ||
+		r.Results[0].Stock.Ticker != "SYNB" || len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], outage.Error()) {
+		t.Fatal(err, &out)
+	}
+	a.save = func(*cache.Store, cache.Run) (string, error) {
+		t.Error("saved a run for an unanswered lookup")
+		return "", nil
+	}
+	lookup("NEW", 4, outage.Error())
+	if out.Len() != 0 || !strings.Contains(stderr.String(), "no usable row for NEW") {
+		t.Fatalf("missing fallback: stdout %q, stderr %q", &out, &stderr)
+	}
+	fetchErr = provider.ErrUnknown
+	lookup("SYNB", 3, provider.ErrUnknown.Error())
+	if out.Len() != 0 {
+		t.Fatal("used a cached row despite a definitive provider response", &out)
+	}
+}
+
 func TestEpoch(t *testing.T) {
 	for stamp, want := range map[string]string{"2026-05-16T06:59:00Z": "2026-05-15pm", "2026-05-16T07:00:00Z": "2026-05-16am", "2026-05-17T00:14:00Z": "2026-05-16am", "2026-05-17T00:15:00Z": "2026-05-16pm"} {
 		tm, _ := time.Parse(time.RFC3339, stamp)

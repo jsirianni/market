@@ -333,6 +333,17 @@ func checkFailures(t *testing.T, h harness) {
 	h.set(closeDate, response{code: 429, retry: "1"}, response{code: 503}, response{code: 200, body: []byte(bars)})
 	h.json(t, 0, "screen")
 	h.assertRequests(t, tickers, holiday, closeDate, closeDate, closeDate, listings, splits, issuers, facts)
+	out, diagnostic := h.run(t, 3, "company", "NEW", "--refresh")
+	if out != "" || !strings.Contains(diagnostic, "unknown or ambiguous") {
+		t.Fatal(out, diagnostic)
+	}
+	h.assertRequests(t, tickers)
+	h.set(tickers, response{code: 429, retry: "121"})
+	out, diagnostic = h.run(t, 4, "company", "NEW", "--refresh")
+	if out != "" || !strings.Contains(diagnostic, "deferred") || !strings.Contains(diagnostic, "no usable row for NEW") {
+		t.Fatal(out, diagnostic)
+	}
+	h.assertRequests(t, tickers)
 	h.sec = "http://192.0.2.1:8765"
 	_, err := h.run(t, 4, "screen", "--refresh")
 	if !strings.Contains(err, "loopback") {
