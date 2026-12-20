@@ -175,3 +175,80 @@ func TestSharesTimingAndDiscrepancy(t *testing.T) {
 		}
 	}
 }
+
+func TestSameTagShareChanges(t *testing.T) {
+	const (
+		scale    = "Conflicting or mis-scaled share counts"
+		material = "Material change in shares outstanding"
+	)
+	for _, tag := range []string{sharesTag, coverTag} {
+		for _, tc := range []struct{ prior, latest, want, warning string }{
+			{"500", "5", "", scale},
+			{"5", "500", "", scale},
+			{"500", "400", "400", material},
+			{"400", "500", "500", material},
+			{"500", "400.01", "40001/100", ""},
+		} {
+			t.Run(tag+"/"+tc.prior+"-to-"+tc.latest, func(t *testing.T) {
+				f := fixture{}
+				f.add(at(annualEnd), map[string]string{tag: tc.latest})
+				f.add(at("2025-09-30"), map[string]string{tag: tc.prior})
+				s := parse(t, f, []domain.Split{})
+				check(t, s, map[string]string{"shares": tc.want})
+				if slices.Contains(s.Warnings, scale) != (tc.warning == scale) ||
+					slices.Contains(s.Warnings, material) != (tc.warning == material) {
+					t.Fatalf("want share warning %q, got %v", tc.warning, s.Warnings)
+				}
+			})
+		}
+	}
+}
+
+func TestShareHistoryWindowAndCorrections(t *testing.T) {
+	f := fixture{}
+	f.add(at(annualEnd), map[string]string{sharesTag: "5"})
+	f.add(at("2025-09-30"), map[string]string{sharesTag: "5", coverTag: "5"})
+	f.add(at("2024-11-10"), map[string]string{sharesTag: "500"}) // 551 days before price
+	check(t, parse(t, f, []domain.Split{}), map[string]string{"shares": "5"})
+
+	// A second matching count must not hide a discrepancy further back.
+	f.add(at("2024-11-11"), map[string]string{sharesTag: "500"})
+	s := parse(t, f, []domain.Split{})
+	check(t, s, map[string]string{"shares": ""})
+	if !slices.Contains(s.Warnings, "Conflicting or mis-scaled share counts") {
+		t.Fatal(s.Warnings)
+	}
+
+	f.add(at("2024-11-11"), map[string]string{sharesTag: "5"})
+	amendment := &f[sharesTag][len(f[sharesTag])-1]
+	amendment.Filed, amendment.Form, amendment.Accn = "2024-12-01", "10-K/A", "SYN-amended"
+	s = parse(t, f, []domain.Split{})
+	check(t, s, map[string]string{"shares": "5"})
+	if src := s.Sources["shares"]; len(src) != 1 || src[0].End != annualEnd {
+		t.Fatal(src)
+	}
+
+	// The older valid observations cannot substitute for an invalid latest count.
+	f.add(at("2026-01-31"), map[string]string{sharesTag: "0"})
+	check(t, parse(t, f, []domain.Split{}), map[string]string{"shares": ""})
+}
+
+func TestShareHistorySplitBasis(t *testing.T) {
+	events := []domain.Split{{Date: "2025-10-01", From: "100", To: "1"}}
+	for _, tc := range []struct{ prior, filed, want string }{
+		{"500", "2025-09-30", "5"}, // The reverse split explains the change.
+		{"5", "2025-09-30", ""},    // Only the aligned counts reveal the discrepancy.
+		{"5", "2025-10-01", "5"},   // The older count may already reflect the split.
+	} {
+		f := fixture{}
+		f.add(at("2025-09-30"), map[string]string{coverTag: tc.prior})
+		f[coverTag][0].Filed = tc.filed
+		f.add(at(annualEnd), map[string]string{coverTag: "5"})
+		s := parse(t, f, events)
+		check(t, s, map[string]string{"shares": tc.want})
+		if slices.Contains(s.Warnings, "Material change in shares outstanding") ||
+			slices.Contains(s.Warnings, "Conflicting or mis-scaled share counts") != (tc.want == "") {
+			t.Fatal(tc, s.Warnings)
+		}
+	}
+}
