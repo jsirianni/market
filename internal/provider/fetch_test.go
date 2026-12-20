@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +113,77 @@ func TestFetch(t *testing.T) {
 	}
 }
 
+func TestFetchVerifiesClassBeforeSplits(t *testing.T) {
+	const index = `{"fields":["cik","name","ticker","exchange"],"data":[
+		[1,"One Inc","ONE","Nasdaq"],[1,"One Inc","OLD","Nasdaq"],[1,"One Inc","OTHER","Nasdaq"],
+		[3,"Three Inc","DUP","Nasdaq"],[4,"Four Inc","DUP","Nasdaq"],[1,"One Inc","PREF","Nasdaq"]
+	]}`
+	const listings = `{"status":"OK","results":[
+		{"ticker":"ONE","active":true,"market":"stocks","locale":"us","currency_name":"usd","cik":"2","type":"CS","primary_exchange":"XNAS"},
+		{"ticker":"OLD","active":false,"market":"stocks","locale":"us","currency_name":"usd","cik":"1","type":"CS","primary_exchange":"XNAS"},
+		{"ticker":"OTHER","active":true,"market":"stocks","locale":"us","currency_name":"usd","cik":"1","type":"CS","primary_exchange":"XNAS"},
+		{"ticker":"DUP","active":true,"market":"stocks","locale":"us","currency_name":"usd","cik":"3","type":"CS","primary_exchange":"XNAS"},
+		{"ticker":"PREF","active":true,"market":"stocks","locale":"us","currency_name":"usd","cik":"1","type":"PFD","primary_exchange":"XNAS"}
+	]}`
+	const splits = `{"status":"OK","results":[
+		{"ticker":"ONE","execution_date":"2026-05-12","split_from":1,"split_to":2},
+		{"ticker":"OLD","execution_date":"2026-05-12","split_from":1,"split_to":4},
+		{"ticker":"OTHER","execution_date":"2026-05-13","split_from":1,"split_to":3},
+		{"ticker":"DUP","execution_date":"2026-05-06","split_from":1,"split_to":5},
+		{"ticker":"PREF","execution_date":"2026-05-12","split_from":1,"split_to":6}
+	]}`
+	const assets = `"Assets":{"units":{"USD":[{"val":200,"end":"2026-05-01","form":"10-Q","filed":"2026-05-07","accn":"balance"}]}},`
+	doc := strings.Replace(validFacts, `"CommonStockSharesOutstanding"`, assets+`"CommonStockSharesOutstanding"`, 1)
+	cfg := fixture(t, map[string]string{
+		tickerPath: index, listPath: listings, splitPath: splits,
+		barsPath + "2026-05-15": strings.Replace(validPrices, "ONE", "OTHER", 1),
+		archives[facts]:         archive(t, name, doc, "CIK0000000003.json", strings.Replace(doc, `"cik":1`, `"cik":3`, 1)),
+	})
+	rows, err := Fetch(t.Context(), cfg, "")
+	want := map[string]string{
+		"ONE": "unverified listing identity", "OLD": "unverified listing identity", "OTHER": "",
+		"DUP": "ambiguous ticker", "PREF": "unsupported security type PFD",
+	}
+	if err != nil || len(rows) != len(want) {
+		t.Fatal(rows, err)
+	}
+	for _, s := range rows {
+		if reason, ok := want[s.Ticker]; !ok || s.Excluded != reason {
+			t.Fatalf("unexpected classification: %+v", s)
+		}
+		delete(want, s.Ticker)
+		if src := s.Sources["assets"]; s.Inputs["assets"] != "200" || len(src) != 1 || src[0].Accn != "balance" {
+			t.Errorf("%s lost financial facts: %+v", s.Ticker, s)
+		}
+		if s.Ticker == "OTHER" {
+			src := s.Sources["shares"]
+			if s.Excluded != "" || s.Inputs["shares"] != "30" || len(src) != 2 || src[0].Value != "10" ||
+				src[1].Tag != "massive:split" || src[1].Value != "3" || src[1].End != "2026-05-13" {
+				t.Errorf("wrong adjustment for verified class: %+v", s)
+			}
+			continue
+		}
+		// DUP's split predates its filing and would leave a warning even
+		// if the adjusted count were discarded after normalization.
+		if s.Inputs["shares"] != "" || len(s.Sources["shares"]) != 0 ||
+			!slices.Contains(s.Warnings, "Per-class capitalization unverified") ||
+			slices.Contains(s.Warnings, "Ambiguous split ratio or restated share basis on 2026-05-06") {
+			t.Errorf("unverified class used split evidence: %+v", s)
+		}
+	}
+}
+
+func TestCompanySplitWithoutClose(t *testing.T) {
+	cfg := fixture(t, map[string]string{
+		barsPath + "2026-05-15": strings.Replace(validPrices, "ONE", "OTHER", 1),
+		splitPath:               `{"status":"OK","results":[{"ticker":"ONE","execution_date":"2026-05-12","split_from":1,"split_to":2}]}`,
+	})
+	rows, err := Fetch(t.Context(), cfg, "ONE")
+	if err != nil || len(rows) != 1 || rows[0].Price != "" || rows[0].Inputs["shares"] != "20" || len(rows[0].Sources["shares"]) != 2 {
+		t.Fatal(rows, err)
+	}
+}
+
 func TestCompanyWithholdsUnverifiedPrice(t *testing.T) {
 	const balances = `
 		"AssetsCurrent":{"units":{"USD":[{"val":20,"end":"2026-05-01","form":"10-Q","filed":"2026-05-07","accn":"example"}]}},
@@ -128,8 +200,8 @@ func TestCompanyWithholdsUnverifiedPrice(t *testing.T) {
 		t.Run(tc.from+"-"+tc.to, func(t *testing.T) {
 			cfg := fixture(t, map[string]string{listPath: strings.Replace(validListing, tc.from, tc.to, 1), facts + name: doc})
 			rows, err := Fetch(t.Context(), cfg, "ONE")
-			if err != nil || len(rows) != 1 || rows[0].Excluded != tc.reason || rows[0].Price != "" {
-				t.Fatal("unverified close available", rows, err)
+			if err != nil || len(rows) != 1 || rows[0].Excluded != tc.reason || rows[0].Price != "" || rows[0].Inputs["shares"] != "" {
+				t.Fatal("unverified listing supplied price or shares", rows, err)
 			}
 			ratios := metrics.Calculate(rows[0], config.Policy{MaxDays: 180, WarnDays: 135, ShareDays: 120}).Ratios
 			if ratios["market_cap"] != nil || ratios["current_ratio"] == nil || ratios["current_ratio"].RatString() != "2" {
