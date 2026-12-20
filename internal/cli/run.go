@@ -127,7 +127,7 @@ func (a app) execute(ctx context.Context, o options) (string, int, error) {
 			if err != nil {
 				return "", 2, err
 			}
-			if r.Scope != "" && r.Scope != o.ticker {
+			if !r.Allows(o.ticker) {
 				return "", 2, errors.New("single-company run cannot evaluate this query")
 			}
 			r.RunID = o.run
@@ -146,6 +146,9 @@ func (a app) execute(ctx context.Context, o options) (string, int, error) {
 		}
 		if o.cmd == "refresh" && warning == nil {
 			return fmt.Sprintf("Refreshed %s (%d securities)\n", r.ID, r.Count), 0, nil
+		}
+		if o.run == "" && o.ticker != "" && r.Scope == "" {
+			q.ExactOnly = store.RequiresExact(o.ticker, r.Collected)
 		}
 		if err := store.Walk(r.Snapshot, q.Add); err != nil {
 			return "", 4, fmt.Errorf("cache read failed, use --refresh: %w", err)

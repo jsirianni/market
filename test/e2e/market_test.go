@@ -49,6 +49,7 @@ func TestCLI(t *testing.T) {
 		"screen": checkScreen, "lookup": checkLookup, "demo": checkDemo,
 		"failures": checkFailures, "recovery": checkRecovery, "unusable": checkUnusable,
 		"interrupt": checkInterrupt, "ambiguity": checkAmbiguity, "loss": checkLoss,
+		"tickerCase": checkTickerCase,
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := harness{exe, t.TempDir(), t.TempDir(), clock, mockProviders(t)}
@@ -61,9 +62,9 @@ type result struct {
 	Status string
 	Rank   int
 	Stock  struct {
-		Ticker  string
-		Inputs  map[string]string
-		Sources map[string][]struct{ Tag, Accession string }
+		Ticker, CIK string
+		Inputs      map[string]string
+		Sources     map[string][]struct{ Tag, Accession string }
 	}
 	Metrics map[string]struct {
 		Value               *float64
@@ -221,6 +222,13 @@ func checkLookup(t *testing.T, h harness) {
 		t.Fatal("cold single issuer lookup failed")
 	}
 	h.assertRequests(t, tickers, holiday, closeDate, listings, splits, oneIssuer, oneFacts)
+	for _, flags := range [][]string{nil, {"--offline"}, {"--run", r.Run}} {
+		got := h.json(t, 0, append([]string{"company", "brav"}, flags...)...)
+		if !reflect.DeepEqual(got, r) {
+			t.Fatal("lowercase lookup did not reuse the same company")
+		}
+	}
+	h.assertRequests(t)
 }
 
 func checkDemo(t *testing.T, h harness) {
@@ -389,6 +397,83 @@ func checkAmbiguity(t *testing.T, h harness) {
 	}
 	h.assertRequests(t)
 }
+
+func checkTickerCase(t *testing.T, h harness) {
+	t.Helper()
+	// Two distinct issuers whose symbols differ only in case.
+	h.mu.Lock()
+	rename := strings.NewReplacer("ALFA", "ABCpD", "BRAV", "ABCPD")
+	for _, path := range []string{tickers, closeDate, listings, splits} {
+		body := rename.Replace(string(h.routes[path][0].body))
+		if path == listings {
+			body = strings.Replace(body, `"CS"`, `"PFD"`, 1)
+		}
+		h.routes[path][0].body = []byte(body)
+	}
+	h.mu.Unlock()
+	type company struct{ ticker, cik, status, submission, facts string }
+	both := []company{
+		{"ABCpD", "0000000001", "excluded", alfaIssuer, alfaFacts},
+		{"ABCPD", "0000000002", "rejected", oneIssuer, oneFacts},
+	}
+	check := func(c company, flags ...string) report {
+		t.Helper()
+		r := h.json(t, 0, append([]string{"company", c.ticker}, flags...)...)
+		if r.Counts.Universe != 1 || len(r.Results) != 1 || r.Results[0].Stock.Ticker != c.ticker ||
+			r.Results[0].Stock.CIK != c.cik || r.Results[0].Status != c.status {
+			t.Fatalf("%s %v: wrong issuer or decision: %+v", c.ticker, flags, r)
+		}
+		return r
+	}
+	h.run(t, 3, "company", "abcpd")
+	h.assertRequests(t, tickers)
+	for i, c := range both {
+		h.mu.Lock()
+		h.wantCIK = c.cik
+		h.mu.Unlock()
+		r := check(c)
+		h.assertRequests(t, tickers, holiday, closeDate, listings, splits, c.submission, c.facts)
+		check(c, "--run", r.Run)
+		h.run(t, 2, "company", both[1-i].ticker, "--run", r.Run)
+		h.run(t, 2, "company", "abcpd", "--run", r.Run)
+		h.run(t, 3, "company", "abcpd", "--offline")
+		h.assertRequests(t)
+	}
+	for _, c := range both {
+		check(c)
+		check(c, "--offline")
+	}
+	h.assertRequests(t)
+	h.mu.Lock()
+	h.wantCIK = ""
+	h.mu.Unlock()
+	full := h.json(t, 0, "screen")
+	h.assertRequests(t, tickers, holiday, closeDate, listings, splits, issuers, facts)
+	for _, flags := range [][]string{nil, {"--offline"}, {"--run", full.Run}} {
+		for _, c := range both {
+			if r := check(c, flags...); r.Snapshot != full.Snapshot {
+				t.Fatal("expected a lookup in the full snapshot")
+			}
+		}
+		h.run(t, 3, append([]string{"company", "abcpd"}, flags...)...)
+	}
+	h.assertRequests(t)
+
+	// With no collision, a lowercase lookup can cache and replay a mixed-case symbol.
+	h.cache = t.TempDir()
+	h.mu.Lock()
+	h.wantCIK = both[0].cik
+	h.mu.Unlock()
+	h.set(tickers, response{code: 200, body: []byte(`{"fields":["cik","name","ticker","exchange"],"data":[[1,"Alfa","ABCpD","Nasdaq"]]}`)})
+	single := h.json(t, 0, "company", "abcpd")
+	h.assertRequests(t, tickers, holiday, closeDate, listings, splits, alfaIssuer, alfaFacts)
+	if got := check(both[0], "--offline"); !reflect.DeepEqual(single, got) {
+		t.Fatal("mixed-case issuer changed on offline lookup")
+	}
+	check(both[0], "--run", single.Run)
+	h.assertRequests(t)
+}
+
 func checkLoss(t *testing.T, h harness) {
 	t.Helper()
 	h.wantCIK = "0000000002"

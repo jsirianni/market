@@ -45,6 +45,21 @@ func TestParsing(t *testing.T) {
 	}
 }
 
+func TestCompanyTickerInput(t *testing.T) {
+	get := func(string) string { return "" }
+	for _, ticker := range []string{"ABCpD", "AM/D^p", "aMd", strings.Repeat("X", 32)} {
+		o, err := parse([]string{"company", ticker, "--demo"}, get)
+		if err != nil || o.ticker != ticker {
+			t.Errorf("company %q: parsed %q, %v", ticker, o.ticker, err)
+		}
+	}
+	for _, invalid := range []string{"", ".AMD", "A:B", "A B", "Aı", strings.Repeat("X", 33)} {
+		if _, err := parse([]string{"company", invalid, "--demo"}, get); err == nil {
+			t.Errorf("accepted ticker %q", invalid)
+		}
+	}
+}
+
 func TestRun(t *testing.T) {
 	if Run(t.Context(), nil, io.Discard, io.Discard) != 0 || Run(t.Context(), []string{"version"}, brokenWriter{}, io.Discard) != 1 {
 		t.Fatal("output")
@@ -217,10 +232,11 @@ func TestShareClassAliases(t *testing.T) {
 		}
 		s := demo.Stocks()[0]
 		s.Ticker = "TWO-B"
+		s.UniqueTicker = true
 		return []domain.Stock{s}, nil
 	}
 	var r report.Report
-	for _, args := range [][]string{{"company", "TWO.B"}, {"company", "two-b", "--offline"}, {"company", "TWO-B", "--run"}} {
+	for _, args := range [][]string{{"company", "TWO.B"}, {"company", "two-b", "--offline"}, {"company", "TWO-B", "--run"}, {"company", "two.b", "--run"}} {
 		if args[len(args)-1] == "--run" {
 			args = append(args, r.RunID)
 		}
@@ -232,4 +248,41 @@ func TestShareClassAliases(t *testing.T) {
 			t.Fatal(calls, err)
 		}
 	}
+}
+
+func TestNewCollisionBlocksOlderFallback(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	a := defaultApp()
+	a.get = func(key string) string {
+		if key == "MARKET_CACHE_DIR" {
+			return dir
+		}
+		return ""
+	}
+	now := time.Date(2026, 5, 16, 15, 0, 0, 0, time.UTC)
+	a.clock = func() time.Time { return now }
+	full, single := demo.Stocks()[0], demo.Stocks()[1]
+	full.Ticker, single.Ticker = "ABCPD", "ABCpD"
+	a.fetch = func(_ context.Context, _ provider.Config, ticker string) ([]domain.Stock, error) {
+		if ticker == "" {
+			return []domain.Stock{full}, nil
+		}
+		return []domain.Stock{single}, nil
+	}
+	check := func(code int, args ...string) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		if got := a.run(t.Context(), args, &out, &stderr); got != code || code == 3 && out.Len() != 0 {
+			t.Fatalf("%v: code %d, %s %s", args, got, &out, &stderr)
+		}
+	}
+	check(0, "screen")
+	check(0, "company", "abcpd", "--offline")
+	now = now.Add(time.Minute)
+	check(0, "company", "ABCpD", "--refresh")
+	check(3, "company", "abcpd", "--offline")
+	check(0, "company", "ABCPD", "--offline")
+	check(0, "company", "ABCpD", "--offline")
 }

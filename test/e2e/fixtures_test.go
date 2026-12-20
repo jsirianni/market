@@ -17,17 +17,19 @@ import (
 )
 
 const (
-	clock     = "2026-04-04T16:00:00Z" // Saturday. The preceding Friday has no bars.
-	tickers   = "/files/company_tickers_exchange.json"
-	issuers   = "/Archives/edgar/daily-index/bulkdata/submissions.zip"
-	facts     = "/Archives/edgar/daily-index/xbrl/companyfacts.zip"
-	group     = "/v2/aggs/grouped/locale/us/market/stocks/"
-	holiday   = group + "2026-04-03"
-	closeDate = group + "2026-04-02"
-	listings  = "/v3/reference/tickers"
-	splits    = "/stocks/v1/splits"
-	oneIssuer = "/submissions/CIK0000000002.json"
-	oneFacts  = "/api/xbrl/companyfacts/CIK0000000002.json"
+	clock      = "2026-04-04T16:00:00Z" // Saturday. The preceding Friday has no bars.
+	tickers    = "/files/company_tickers_exchange.json"
+	issuers    = "/Archives/edgar/daily-index/bulkdata/submissions.zip"
+	facts      = "/Archives/edgar/daily-index/xbrl/companyfacts.zip"
+	group      = "/v2/aggs/grouped/locale/us/market/stocks/"
+	holiday    = group + "2026-04-03"
+	closeDate  = group + "2026-04-02"
+	listings   = "/v3/reference/tickers"
+	splits     = "/stocks/v1/splits"
+	alfaIssuer = "/submissions/CIK0000000001.json"
+	alfaFacts  = "/api/xbrl/companyfacts/CIK0000000001.json"
+	oneIssuer  = "/submissions/CIK0000000002.json"
+	oneFacts   = "/api/xbrl/companyfacts/CIK0000000002.json"
 )
 
 // These nominal dollars and shares are independent of the CLI's demo dataset.
@@ -135,7 +137,7 @@ func (p *providers) handle(t *testing.T, sec bool) http.HandlerFunc {
 		defer p.mu.Unlock()
 		path := r.URL.Path
 		p.paths = append(p.paths, path)
-		if sec != (path == tickers || path == issuers || path == facts || path == oneIssuer || path == oneFacts) ||
+		if sec != (path == tickers || path == issuers || path == facts || path == oneIssuer || path == oneFacts || path == alfaIssuer || path == alfaFacts) ||
 			r.Method != "GET" || r.Header.Get("Accept-Encoding") != "identity" || strings.Contains(r.RequestURI, "fixture-key") {
 			t.Errorf("misrouted or unsafe request for %s", path)
 		}
@@ -205,6 +207,7 @@ func mockProviders(t *testing.T) *providers {
 		listings:  []byte(`{"status":"OK","results":[` + strings.Join(reference, ",") + `]}`),
 		splits:    []byte(`{"status":"OK","results":[{"ticker":"ALFA","execution_date":"2026-03-03","split_from":1,"split_to":2}]}`),
 		issuers:   archive(t, submissions), facts: archive(t, reports), oneIssuer: submissions[1], oneFacts: reports[1],
+		alfaIssuer: submissions[0], alfaFacts: reports[0],
 	} {
 		p.set(path, response{code: 200, body: body})
 	}

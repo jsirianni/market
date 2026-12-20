@@ -22,11 +22,19 @@ import (
 
 // Snapshot identifies one immutable sequence of issuer records.
 type Snapshot struct {
-	ID        string    `json:"snapshot"`
-	PriceDate string    `json:"price_date"`
-	Collected time.Time `json:"collected"`
-	Scope     string    `json:"scope,omitempty"`
-	Count     int       `json:"count"`
+	ID           string    `json:"snapshot"`
+	PriceDate    string    `json:"price_date"`
+	Collected    time.Time `json:"collected"`
+	Scope        string    `json:"scope,omitempty"`
+	UniqueTicker bool      `json:"unique_ticker,omitempty"`
+	Count        int       `json:"count"`
+}
+
+// Allows checks a single-company scope against the SEC index at collection
+// time. Older manifests without uniqueness evidence require an exact symbol.
+func (snap Snapshot) Allows(ticker string) bool {
+	key := domain.Symbol(ticker)
+	return snap.Scope == "" || snap.Scope == key || snap.UniqueTicker && strings.EqualFold(snap.Scope, key)
 }
 
 // Run records the exact inputs and screening policy used for one evaluation.
@@ -78,7 +86,7 @@ var validID = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var artifact = regexp.MustCompile(`^(?:snapshot|run|current)-[a-f0-9]{64}\.json$|^staging-market-([A-Z2-7]{26}|[0-9]+)$`)
 
 func sum(data []byte) string    { return fmt.Sprintf("%x", sha256.Sum256(data)) }
-func current(key string) string { return "current-" + sum([]byte(key)) + ".json" }
+func current(key string) string { return "current-" + sum([]byte(strings.ToUpper(key))) + ".json" }
 
 // Clear removes only market's own records and abandoned download files.
 func (s *Store) Clear() error {
@@ -137,20 +145,37 @@ type manifest struct {
 	Digest string `json:"sha256"`
 }
 
+// Keep case variants in one atomic pointer. A newly discovered collision
+// replaces any previous permission to use the symbol ignoring case.
+type active struct {
+	manifest
+	Variants map[string]manifest `json:"variants,omitempty"`
+}
+
 func (snap Snapshot) digest() string {
-	return sum([]byte(fmt.Sprintf("%s\n%s\n%s\n%q\n%d", snap.ID, snap.PriceDate, snap.Collected.Format(time.RFC3339Nano), snap.Scope, snap.Count)))
+	scope := snap.Scope
+	if snap.UniqueTicker {
+		scope = "unique:" + scope
+	}
+	return sum([]byte(fmt.Sprintf("%s\n%s\n%s\n%q\n%d", snap.ID, snap.PriceDate, snap.Collected.Format(time.RFC3339Nano), scope, snap.Count)))
 }
 
 // Publish commits the data before switching the active pointer for this scope.
 func (s *Store) Publish(stocks []domain.Stock, now time.Time, scope string) (Snapshot, error) {
 	var snap Snapshot
-	if len(stocks) == 0 || now.IsZero() || scope != "" && (len(stocks) != 1 || canonical(scope) != canonical(stocks[0].Ticker)) {
+	if len(stocks) == 0 || now.IsZero() {
 		return snap, errors.New("empty or mismatched snapshot")
+	}
+	if scope != "" {
+		snap.Scope, snap.UniqueTicker = domain.Symbol(stocks[0].Ticker), stocks[0].UniqueTicker
+		if len(stocks) != 1 || !snap.Allows(scope) {
+			return Snapshot{}, errors.New("mismatched company snapshot")
+		}
 	}
 	if _, err := time.Parse(time.DateOnly, stocks[0].PriceDate); err != nil {
 		return snap, errors.New("invalid snapshot date")
 	}
-	snap = Snapshot{PriceDate: stocks[0].PriceDate, Collected: now, Scope: scope, Count: len(stocks)}
+	snap.PriceDate, snap.Collected, snap.Count = stocks[0].PriceDate, now, len(stocks)
 	err := s.publish(func(w io.Writer) (string, error) {
 		h := sha256.New()
 		if err := encode(io.MultiWriter(w, h), stocks); err != nil {
@@ -162,26 +187,35 @@ func (s *Store) Publish(stocks []domain.Stock, now time.Time, scope string) (Sna
 	if err != nil {
 		return snap, err
 	}
-	b, err := json.Marshal(manifest{snap, snap.digest()})
+	pointer := active{manifest: manifest{snap, snap.digest()}}
+	if snap.Scope != "" && !snap.UniqueTicker {
+		if old, err := s.readActive(snap.Scope); err == nil && !old.UniqueTicker {
+			pointer.Variants = old.Variants
+			if pointer.Variants == nil {
+				pointer.Variants = make(map[string]manifest)
+			}
+			pointer.Variants[old.Scope] = old.manifest
+			delete(pointer.Variants, snap.Scope)
+		}
+	}
+	b, err := json.Marshal(pointer)
 	if err != nil {
 		return snap, err
 	}
-	if err := s.save(current(scope), b); err != nil {
+	if err := s.save(current(snap.Scope), b); err != nil {
 		return Snapshot{}, err
 	}
 	return snap, nil
 }
-
-func canonical(ticker string) string { return strings.ReplaceAll(ticker, "-", ".") }
 
 const recordLimit = 8 << 20
 
 func encode(w io.Writer, stocks []domain.Stock) error {
 	seen := make(map[string]bool, len(stocks))
 	for _, stock := range stocks {
-		key := canonical(stock.Ticker)
-		if key == "" || seen[key] || stock.PriceDate != stocks[0].PriceDate {
-			return errors.New("empty or duplicate ticker or mixed price dates")
+		key := domain.Symbol(stock.Ticker)
+		if !domain.ValidTicker(stock.Ticker) || seen[key] || stock.PriceDate != stocks[0].PriceDate {
+			return errors.New("invalid or duplicate ticker or mixed price dates")
 		}
 		seen[key] = true
 		b, err := json.Marshal(stock)
@@ -209,14 +243,44 @@ func (s *Store) metadata(name string) ([]byte, error) {
 	return data, err
 }
 
+func (s *Store) readActive(scope string) (active, error) {
+	var pointer active
+	data, err := s.metadata(current(scope))
+	if err != nil {
+		return pointer, err
+	}
+	if json.Unmarshal(data, &pointer) != nil || !strings.EqualFold(pointer.Scope, scope) || !pointer.valid() {
+		return pointer, errors.New("invalid cache manifest")
+	}
+	return pointer, nil
+}
+
+func (m manifest) valid() bool {
+	return validID.MatchString(m.ID) && m.Count > 0 && m.Digest == m.digest()
+}
+
+// RequiresExact prevents an older full snapshot from supplying a fallback
+// after a more recent single-company lookup found a case collision.
+func (s *Store) RequiresExact(ticker string, collected time.Time) bool {
+	pointer, err := s.readActive(domain.Symbol(ticker))
+	return err == nil && !pointer.UniqueTicker && pointer.Collected.After(collected)
+}
+
 // Current reads and verifies the active manifest. Walk verifies its data.
 func (s *Store) Current(scope string) (Snapshot, error) {
-	var snap manifest
-	data, err := s.metadata(current(scope))
+	scope = domain.Symbol(scope)
+	pointer, err := s.readActive(scope)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if json.Unmarshal(data, &snap) != nil || !validID.MatchString(snap.ID) || snap.Count < 1 || snap.Scope != scope || snap.Digest != snap.digest() {
+	if pointer.Allows(scope) {
+		return pointer.Snapshot, nil
+	}
+	snap, ok := pointer.Variants[scope]
+	if !ok {
+		return Snapshot{}, fs.ErrNotExist
+	}
+	if snap.Scope != scope || !snap.valid() {
 		return Snapshot{}, errors.New("invalid cache manifest")
 	}
 	return snap.Snapshot, nil

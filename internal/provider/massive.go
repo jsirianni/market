@@ -15,9 +15,7 @@ import (
 
 var (
 	eastern, _ = time.LoadLocation("America/New_York") // tzdata is embedded.
-	// Massive uses mixed case for preferred series, e.g. ABCpD.
-	securityName = regexp.MustCompile(`^[A-Z0-9][A-Za-z0-9.\-^/]{0,31}$`)
-	digits       = regexp.MustCompile(`^[0-9]{1,10}$`)
+	digits     = regexp.MustCompile(`^[0-9]{1,10}$`)
 )
 
 func cik(s string) string {
@@ -26,9 +24,6 @@ func cik(s string) string {
 	}
 	return strings.Repeat("0", 10-len(s)) + s
 }
-
-// SEC uses hyphens in share class suffixes where Massive uses periods.
-func symbol(s string) string { return strings.ReplaceAll(s, "-", ".") }
 
 func positive(n json.Number) bool {
 	x, err := strconv.ParseFloat(n.String(), 64)
@@ -53,11 +48,11 @@ func grouped(b []byte, date string) (map[string]string, error) {
 	}
 	out := make(map[string]string, len(data.Results))
 	for _, row := range data.Results {
-		key := symbol(row.T)
+		key := domain.Symbol(row.T)
 		if row.Time != nil && time.UnixMilli(*row.Time).In(eastern).Format(time.DateOnly) != date {
 			return nil, errors.New("Massive daily bar outside requested session")
 		}
-		if _, duplicate := out[key]; duplicate || row.OTC || !securityName.MatchString(row.T) || !positive(row.C) {
+		if _, duplicate := out[key]; duplicate || row.OTC || !domain.ValidTicker(row.T) || !positive(row.C) {
 			return nil, errors.New("invalid or duplicate closing price")
 		}
 		out[key] = row.C.String()
@@ -158,8 +153,8 @@ func (c *client) market(ctx context.Context, only string) (market, error) {
 	m.listings = make(map[string]listing)
 	m.classes = make(map[string]int)
 	for _, row := range rows {
-		key := symbol(row.Ticker)
-		if _, ok := m.listings[key]; ok || !securityName.MatchString(row.Ticker) {
+		key := domain.Symbol(row.Ticker)
+		if _, ok := m.listings[key]; ok || !domain.ValidTicker(row.Ticker) {
 			return m, errors.New("duplicate or invalid listing")
 		}
 		m.listings[key] = row
@@ -179,8 +174,8 @@ func (c *client) market(ctx context.Context, only string) (market, error) {
 func splitEvents(events []event, start, end string) (map[string][]domain.Split, error) {
 	out := map[string][]domain.Split{}
 	for _, e := range events {
-		ticker := symbol(e.Ticker)
-		if _, err := time.Parse(time.DateOnly, e.Date); err != nil || e.Date < start || e.Date > end || !securityName.MatchString(e.Ticker) ||
+		ticker := domain.Symbol(e.Ticker)
+		if _, err := time.Parse(time.DateOnly, e.Date); err != nil || e.Date < start || e.Date > end || !domain.ValidTicker(e.Ticker) ||
 			!positive(e.From) || !positive(e.To) {
 			return nil, errors.New("invalid Massive split")
 		}

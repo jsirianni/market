@@ -12,6 +12,8 @@ market help
 
 Place query flags after the command and ticker. Both `--flag value` and `--flag=value` work for options taking values. Flags take precedence over the selected JSON file, then built-in defaults. Unknown fields, duplicate flags and incompatible strategies are errors.
 
+Use the exact ticker when available. For example, `market company ABCpD` and `market company ABCPD` can select different issuers. If both symbols exist, `market company abcpd` fails as ambiguous. Lowercase input such as `market company amd` works when only one symbol matches ignoring case. Periods and hyphens are interchangeable for share classes. Tickers accept up to 32 ASCII letters, digits, periods, hyphens, slashes or carets and must start with a letter or digit.
+
 ## Settings
 
 The normal file is `market/config.json` under `os.UserConfigDir()`. On Windows this means `%APPDATA%\market\config.json`. Set `MARKET_CONFIG` or use `--config PATH` to select a different file. An explicitly selected file must exist. Demos ignore ambient configuration and accept an explicit file. Run replay restores the original policy.
@@ -47,7 +49,7 @@ Each setting has the equivalent flag with underscores replaced by dashes, such a
 
 A query automatically fetches missing or stale data. The cache refresh boundaries are 03:00 and 20:15 in New York. `market refresh` forces a new full snapshot. `--refresh` forces a fetch for the current query. `--offline` prohibits provider calls. `--demo` uses the fixed synthetic dataset without reading or writing the live cache.
 
-Use `--run ID` to replay a complete screen or inspect one of its companies. Single-company snapshots apply only to that company. Replay allows output formatting but rejects changed evaluation options. Changing policy or price data requires a new query.
+Use `--run ID` to replay a complete screen or inspect one of its companies. Single-company snapshots apply only to that company. They allow a case-insensitive lookup only when the saved SEC index check confirmed a unique match. Older single-company snapshots require the exact spelling. Replay allows output formatting but rejects changed evaluation options. Changing policy or price data requires a new query.
 
 The default cache root is `market` under `os.UserCacheDir()`, typically `%LOCALAPPDATA%\market` on Windows. Set `MARKET_CACHE_DIR` to choose another root. Live records reside in `live-v1`. Test fixtures use a separate `fixture-v1` namespace. Keep both outside Git.
 
@@ -57,7 +59,7 @@ Each snapshot is a checksummed stream of normalized issuer records. A small per-
 
 ## Output
 
-The default format is `table`. Use `--format json` for a schema 1 object with a snapshot ID, dates, run ID when available, policy, counts, results and any warnings. Policy ratios use exact fraction strings. Result ratios use decimal numbers, so a yield of 0.08 means 8%. An unavailable metric has a null value, a human-readable reason and a stable `reason_code` such as `missing_capex`, `stale_financials` or `nonpositive_earnings`. The code gives the first blocking cause. An ambiguous ticker is rejected on fresh, cached and replayed lookups. Periods and hyphens in a share-class symbol select the same entry. Each company carries normalized inputs and the facts behind those inputs.
+The default format is `table`. Use `--format json` for a schema 1 object with a snapshot ID, dates, run ID when available, policy, counts, results and any warnings. Policy ratios use exact fraction strings. Result ratios use decimal numbers, so a yield of 0.08 means 8%. An unavailable metric has a null value, a human-readable reason and a stable `reason_code` such as `missing_capex`, `stale_financials` or `nonpositive_earnings`. The code gives the first blocking cause. Each company carries normalized inputs and the facts behind those inputs.
 
 A screen returns ranked matches. Counts cover all securities before the row limit. A company lookup shows the individual decision, including exclusion or rejection. Several reasons can apply to a single security, so reason totals can exceed company counts. Diagnostics go to stderr.
 

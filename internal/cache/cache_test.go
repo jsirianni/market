@@ -91,6 +91,65 @@ func TestReplayPreservesInputAndPolicy(t *testing.T) {
 	}
 }
 
+func TestCompanyScopeCase(t *testing.T) {
+	s := handle(t, t.TempDir())
+	row := data()[0]
+	row.Ticker, row.UniqueTicker = "ABCp-D", true
+	mixed, err := s.Publish([]domain.Stock{row}, moment, "abcp.d")
+	if err != nil || mixed.Scope != "ABCp.D" {
+		t.Fatal(mixed, err)
+	}
+	for _, name := range []string{"ABCp-D", "abcp.d", "ABCP.D"} {
+		if snap, err := s.Current(name); err != nil || snap != mixed {
+			t.Fatal(name, snap, err)
+		}
+	}
+	id, err := s.SaveRun(Run{Snapshot: mixed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A subsequent SEC index reports a collision. Both singles must be
+	// independently retrievable and the previous fallback must disappear.
+	row.UniqueTicker = false
+	mixed, err = s.Publish([]domain.Stock{row}, moment, "ABCp.D")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := data()[1]
+	other.Ticker = "ABCP.D"
+	upper, err := s.Publish([]domain.Stock{other}, moment, "ABCP-D")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []Snapshot{mixed, upper} {
+		if got, err := s.Current(want.Scope); err != nil || got != want || got.Allows("abcp-d") {
+			t.Fatal(want, got, err)
+		}
+	}
+	if _, err := s.Current("abcp-d"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("ambiguous fallback", err)
+	}
+	if !s.RequiresExact("abcp-d", moment.Add(-time.Minute)) || s.RequiresExact("abcp-d", moment.Add(time.Minute)) {
+		t.Fatal("wrong ordering of full and single snapshot evidence")
+	}
+	if run, err := s.Replay(id); err != nil || !run.Allows("abcp.d") {
+		t.Fatal("saved run lost its original scope", run, err)
+	}
+	name := current(upper.Scope)
+	raw, err := s.root.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for before, after := range map[string]string{mixed.digest(): upper.digest(), `"count":1`: `"count":1,"unique_ticker":true`} {
+		if err := s.save(name, bytes.ReplaceAll(raw, []byte(before), []byte(after))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Current(mixed.Scope); err == nil {
+			t.Fatal("accepted invalid scope metadata")
+		}
+	}
+}
+
 func TestScopeValidation(t *testing.T) {
 	s := handle(t, t.TempDir())
 	snap := publish(t, s)

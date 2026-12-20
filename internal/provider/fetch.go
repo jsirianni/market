@@ -33,7 +33,7 @@ func priceIssue(s security, l listing) string {
 	if strings.EqualFold(s.exchange, "OTC") || l.Market == "otc" {
 		return "OTC"
 	}
-	if symbol(l.Ticker) != symbol(s.Ticker) || cik(l.CIK) != s.CIK || !l.Active || l.Market != "stocks" {
+	if domain.Symbol(l.Ticker) != domain.Symbol(s.Ticker) || cik(l.CIK) != s.CIK || !l.Active || l.Market != "stocks" {
 		return "unverified listing identity"
 	}
 	venue := exchanges[strings.ToUpper(s.exchange)]
@@ -112,7 +112,7 @@ func Fetch(ctx context.Context, cfg Config, ticker string) ([]domain.Stock, erro
 	stocks := make([]domain.Stock, len(rows))
 	matched := 0
 	for i, row := range rows {
-		key := symbol(row.Ticker)
+		key := domain.Symbol(row.Ticker)
 		s := row.Stock
 		s.PriceDate = m.date
 		s.Excluded = classify(row, m.listings[key], metadata[row.CIK], m.classes[row.CIK])
@@ -138,7 +138,7 @@ func Fetch(ctx context.Context, cfg Config, ticker string) ([]domain.Stock, erro
 			return errors.New("corrupt Company Facts member")
 		}
 		for _, i := range wanted[id] {
-			events := m.splits[symbol(stocks[i].Ticker)]
+			events := m.splits[domain.Symbol(stocks[i].Ticker)]
 			if events == nil {
 				events = []domain.Split{}
 			}
@@ -146,7 +146,7 @@ func Fetch(ctx context.Context, cfg Config, ticker string) ([]domain.Stock, erro
 			if err != nil {
 				return err
 			}
-			if m.classes[id] != 1 || m.listings[symbol(s.Ticker)].Type != "CS" || s.Excluded == "ambiguous ticker" {
+			if m.classes[id] != 1 || m.listings[domain.Symbol(s.Ticker)].Type != "CS" || s.Excluded == "ambiguous ticker" {
 				delete(s.Inputs, "shares")
 				delete(s.Sources, "shares")
 				s.Warnings = append(s.Warnings, "Per-class capitalization unverified")
