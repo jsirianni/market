@@ -24,9 +24,9 @@ var exchanges = map[string]string{
 }
 var fund = regexp.MustCompile(`(?i)\b(ETF|ETN|FUND|TRUST|REIT)\b`)
 
-// priceIssue verifies that the grouped close belongs to this US listing and
-// can be compared with USD filing amounts, regardless of screen eligibility.
-func priceIssue(s security, l listing) string {
+// listingIssue checks the SEC and Massive listing independently of whether
+// the symbol has a closing price or the issuer passes the screen.
+func listingIssue(s security, l listing) string {
 	if s.Excluded != "" {
 		return s.Excluded
 	}
@@ -47,7 +47,7 @@ func priceIssue(s security, l listing) string {
 }
 
 func classify(s security, l listing, meta submission, classes int) string {
-	if issue := priceIssue(s, l); issue != "" {
+	if issue := listingIssue(s, l); issue != "" {
 		return issue
 	}
 	if l.Type != "CS" {
@@ -70,6 +70,20 @@ func classify(s security, l listing, meta submission, classes int) string {
 		return "multiple common share classes"
 	}
 	return ""
+}
+
+// Only the issuer's sole active common listing can use its share count.
+// A verified listing with no events needs a non-nil history for normalize.Company.
+func (m market) splitHistory(s security) []domain.Split {
+	key := domain.Symbol(s.Ticker)
+	l := m.listings[key]
+	if listingIssue(s, l) != "" || l.Type != "CS" || m.classes[s.CIK] != 1 {
+		return nil
+	}
+	if events := m.splits[key]; events != nil {
+		return events
+	}
+	return []domain.Split{}
 }
 
 // Fetch builds a complete candidate dataset. Nothing is published until all
@@ -116,7 +130,7 @@ func Fetch(ctx context.Context, cfg Config, ticker string) ([]domain.Stock, erro
 		s := row.Stock
 		s.PriceDate = m.date
 		s.Excluded = classify(row, m.listings[key], metadata[row.CIK], m.classes[row.CIK])
-		if priceIssue(row, m.listings[key]) == "" {
+		if listingIssue(row, m.listings[key]) == "" {
 			s.Price = m.prices[key]
 			if s.Price != "" {
 				matched++
@@ -138,18 +152,13 @@ func Fetch(ctx context.Context, cfg Config, ticker string) ([]domain.Stock, erro
 			return errors.New("corrupt Company Facts member")
 		}
 		for _, i := range wanted[id] {
-			events := m.splits[domain.Symbol(stocks[i].Ticker)]
+			events := m.splitHistory(rows[i])
 			if events == nil {
-				events = []domain.Split{}
+				stocks[i].Warnings = append(stocks[i].Warnings, "Per-class capitalization unverified")
 			}
 			s, err := normalize.Company(bytes.NewReader(data), stocks[i], cutoff, events)
 			if err != nil {
 				return err
-			}
-			if m.classes[id] != 1 || m.listings[domain.Symbol(s.Ticker)].Type != "CS" || s.Excluded == "ambiguous ticker" {
-				delete(s.Inputs, "shares")
-				delete(s.Sources, "shares")
-				s.Warnings = append(s.Warnings, "Per-class capitalization unverified")
 			}
 			stocks[i] = s
 		}
