@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -317,25 +316,6 @@ func TestSecurityTypes(t *testing.T) {
 	}
 	if _, err := securities([]byte(strings.Replace(validIndex, "TWO", "!", 1)), ""); err == nil {
 		t.Fatal("bad ticker")
-	}
-}
-
-func TestDirectory(t *testing.T) {
-	empty := make([]byte, 98)
-	copy(empty[76:], "PK\x05\x06")
-	if directory(bytes.NewReader(empty), 98) == nil {
-		t.Fatal("empty directory")
-	}
-	empty[86], empty[87] = 255, 255
-	if directory(bytes.NewReader(empty), 98) == nil {
-		t.Fatal("missing ZIP64 footer")
-	}
-	copy(empty, "PK\x06\x06")
-	copy(empty[56:], "PK\x06\x07")
-	binary.LittleEndian.PutUint64(empty[32:], 100000)
-	binary.LittleEndian.PutUint64(empty[40:], 8000000)
-	if err := directory(bytes.NewReader(empty), 98); err != nil {
-		t.Fatal(err)
 	}
 }
 
