@@ -1,12 +1,14 @@
 package screen
 
 import (
+	"encoding/json"
+	"math/big"
+	"testing"
+
 	"github.com/jsirianni/market/internal/config"
 	"github.com/jsirianni/market/internal/demo"
 	"github.com/jsirianni/market/internal/domain"
 	"github.com/jsirianni/market/internal/metrics"
-	"math/big"
-	"testing"
 )
 
 func policy(t *testing.T, opts map[string]string) config.Policy {
@@ -211,7 +213,7 @@ func TestROICWithNegativeBook(t *testing.T) {
 	// Opening and closing invested capital are 120 and 25 million. NOPAT is 12 million.
 	s.Inputs["debt"] = "26000000"
 	r := Evaluate(s, p)
-	if m := r.Metrics["roic"]; m.State != Pass || m.Value == nil || m.Value.String() != "0.1655172414" || m.Code != "" {
+	if m := r.Metrics["roic"]; m.State != Pass || m.Value == nil || m.Value.Rat().Cmp(big.NewRat(24, 145)) != 0 || m.Code != "" {
 		t.Errorf("ROIC with debt: %+v", m)
 	}
 	for _, key := range []string{"pb", "debt_equity", "graham_discount"} {
@@ -221,6 +223,24 @@ func TestROICWithNegativeBook(t *testing.T) {
 	}
 	if r.Metrics["book"].State != Fail || r.Status != Rejected {
 		t.Errorf("negative book must reject the stock: %s, %+v", r.Status, r.Metrics["book"])
+	}
+}
+
+func TestMetricJSON(t *testing.T) {
+	data, err := json.Marshal([]Metric{
+		test(big.NewRat(-2, 3), "display", false, ""),
+		test(nil, "display", false, "missing_book"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Metric
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Value == nil || got[0].Value.Rat().Cmp(metrics.Parse("-0.6666666667")) != 0 ||
+		got[1].Value != nil || got[1].State != Unknown || got[1].Code != "missing_book" {
+		t.Errorf("unexpected reported metrics: %s", data)
 	}
 }
 

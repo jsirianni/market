@@ -4,6 +4,7 @@ package report
 import (
 	"fmt"
 	"maps"
+	"math/big"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -35,20 +36,19 @@ func number(s string, pct bool) string {
 	if s == "2/3" && !pct {
 		return s
 	}
-	v := metrics.Parse(s)
+	return format(metrics.Parse(s), pct)
+}
+func format(v metrics.Num, pct bool) string {
 	if v == nil {
 		return "—"
 	}
 	if pct {
-		return v.Mul(v, metrics.Parse("100")).FloatString(2) + "%"
+		return new(big.Rat).Mul(v, big.NewRat(100, 1)).FloatString(2) + "%"
 	}
 	return v.FloatString(2)
 }
 func value(m screen.Metric, pct bool) string {
-	if m.Value == nil {
-		return "—"
-	}
-	return number(m.Value.String(), pct)
+	return format(m.Value.Rat(), pct)
 }
 
 // Table formats a company explanation or a ranked screen.
