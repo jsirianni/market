@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,44 +112,30 @@ func issuer(r io.Reader, id string) (submission, error) {
 	return doc.submission, nil
 }
 
-// Bound directory allocation before zip.NewReader. SEC archives are single disk,
-// without comments. ZIP64 is required for bulk files with 65,535+ entries.
-func directory(f io.ReaderAt, n int64) error {
-	var end [22]byte
-	bad := errors.New("invalid SEC archive directory")
-	if _, e := f.ReadAt(end[:], n-22); e != nil || !bytes.Equal(end[:4], []byte("PK\x05\x06")) || end[20] != 0 || end[21] != 0 {
-		return bad
-	}
-	order := binary.LittleEndian
-	count := uint64(order.Uint16(end[10:]))
-	size := uint64(order.Uint32(end[12:]))
-	if count == 65535 || size == 0xffffffff || order.Uint32(end[16:]) == 0xffffffff {
-		var wide [76]byte
-		if _, e := f.ReadAt(wide[:], n-98); e != nil || string(wide[:4]) != "PK\x06\x06" || string(wide[56:60]) != "PK\x06\x07" {
-			return bad
-		}
-		count = order.Uint64(wide[32:])
-		size = order.Uint64(wide[40:])
-	}
-	if count == 0 || count > 2000000 || size > 256<<20 || size < count*46 {
-		return bad
-	}
-	return nil
-}
-
 type visitor func(id string, r io.Reader) error
 
 // ZIP and JSON decoders may replace underlying read errors with format errors.
 // Retain actual file failures, leaving a truncated or malformed ZIP as a data error.
 type stageReader struct {
 	io.ReaderAt
-	failure error
+	failure     error
+	zip64Marker int64
 }
 
 func (r *stageReader) ReadAt(p []byte, off int64) (int, error) {
 	n, err := r.ReaderAt.ReadAt(p, off)
 	if off >= 0 && err != nil && !errors.Is(err, io.EOF) {
 		r.failure = &storageError{"read", err}
+	}
+	// Some ZIP64 writers leave all classic fields unsaturated. Present the
+	// entry-count sentinel so archive/zip uses the validated ZIP64 offset
+	// instead of guessing a base offset from the classic footer.
+	if r.zip64Marker != 0 {
+		for i := range int64(2) {
+			if j := r.zip64Marker + i - off; j >= 0 && j < int64(n) {
+				p[j] = 0xff
+			}
+		}
 	}
 	return n, err
 }
@@ -162,7 +147,7 @@ func visitArchive(ctx context.Context, f io.ReaderAt, n int64, wanted map[string
 			result = source.failure
 		}
 	}()
-	if err := directory(source, n); err != nil {
+	if err := source.directory(ctx, n, 2_000_000, 256<<20); err != nil {
 		return err
 	}
 	z, err := zip.NewReader(source, n)
