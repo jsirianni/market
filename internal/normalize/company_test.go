@@ -69,8 +69,8 @@ func (f fixture) json() []byte {
 
 func parse(t *testing.T, f fixture, events []domain.Split) domain.Stock {
 	t.Helper()
-	s, err := Company(bytes.NewReader(f.json()), stock, "2026-05-17", events)
-	if err != nil {
+	s := stock
+	if err := Company(bytes.NewReader(f.json()), "2026-05-17", Listing{&s, events}); err != nil {
 		t.Fatal(err)
 	}
 	for k, v := range s.Inputs {
@@ -394,23 +394,81 @@ func TestAnnualFormEvidence(t *testing.T) {
 	}
 }
 
+func TestCompanyListings(t *testing.T) {
+	f := fixture{}
+	f.add(at(annualEnd), map[string]string{"Assets": "200", sharesTag: "10"})
+	// Give all three rows overlapping warning storage before normalization.
+	shared := make([]string, 1, 8)
+	shared[0] = "Existing warning"
+	adjusted, withheld, unchanged := stock, stock, stock
+	adjusted.Warnings, withheld.Warnings, unchanged.Warnings = shared, shared, shared
+	err := Company(bytes.NewReader(f.json()), priceDay,
+		Listing{&adjusted, []domain.Split{{Date: "2026-02-01", From: "1", To: "2"}}},
+		Listing{&withheld, nil},
+		Listing{&unchanged, []domain.Split{}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []domain.Stock{adjusted, withheld, unchanged} {
+		if s.End != annualEnd || s.Inputs["assets"] != "200" || len(s.Sources["assets"]) != 1 ||
+			!slices.Contains(s.Warnings, "Existing warning") || !slices.Contains(s.Warnings, "No comparable trailing year") ||
+			!slices.IsSorted(s.Warnings) {
+			t.Fatalf("missing issuer data or warnings: %+v", s)
+		}
+	}
+	if adjusted.Inputs["shares"] != "20" || len(adjusted.Sources["shares"]) != 2 ||
+		unchanged.Inputs["shares"] != "10" || len(unchanged.Sources["shares"]) != 1 ||
+		withheld.Inputs["shares"] != "" || len(withheld.Sources["shares"]) != 0 ||
+		!slices.Contains(withheld.Warnings, "Split history unavailable") || slices.Contains(unchanged.Warnings, "Split history unavailable") ||
+		!slices.Equal(adjusted.Warnings, unchanged.Warnings) {
+		t.Fatal(adjusted, withheld, unchanged)
+	}
+	adjusted.Inputs["assets"] = "0"
+	adjusted.Sources["assets"][0].Value = "0"
+	delete(adjusted.Sources, "assets")
+	adjusted.Warnings[0] = "changed"
+	for _, s := range []domain.Stock{withheld, unchanged} {
+		if s.Inputs["assets"] != "200" || len(s.Sources["assets"]) != 1 ||
+			s.Sources["assets"][0].Value != "200" || s.Warnings[0] == "changed" {
+			t.Errorf("mutation crossed listing boundaries: %+v", s)
+		}
+	}
+}
+
+func TestInvalidListingGroup(t *testing.T) {
+	s := stock
+	otherCIK, otherDate := stock, stock
+	otherCIK.CIK = "0000000001"
+	otherDate.PriceDate = "2026-05-14"
+	for _, listings := range [][]Listing{
+		nil, {{}}, {{}, {Stock: &s}}, {{Stock: &otherCIK}, {Stock: &s}}, {{Stock: &otherDate}, {Stock: &s}},
+	} {
+		if err := Company(strings.NewReader(`{"cik":123,"facts":{"us-gaap":{}}}`), priceDay, listings...); err == nil {
+			t.Fatal("accepted invalid listings", listings)
+		}
+	}
+}
+
 func TestInvalidIssuer(t *testing.T) {
+	s := stock
+	l := Listing{Stock: &s}
 	for _, raw := range []string{
 		"{", "null", `{"cik":123,"facts":{}}`, `{"cik":123,"facts":{"us-gaap":{}}}{}`,
 		`{"cik":1,"facts":{"us-gaap":{}}}`,
 		`{"cik":123,"facts":{"us-gaap":{"Assets":{"units":{"USD":{}}}}}}`,
 		`{"cik":123,"facts":{"us-gaap":{"Assets":{"units":{"USD":[42]}}}}}`,
 	} {
-		if _, err := Company(strings.NewReader(raw), stock, priceDay, nil); err == nil {
+		if err := Company(strings.NewReader(raw), priceDay, l); err == nil {
 			t.Fatal(raw)
 		}
 	}
-	if _, err := Company(nil, stock, "2024-02-29", nil); err == nil {
+	if err := Company(nil, "2024-02-29", l); err == nil {
 		t.Fatal("accepted cutoff before prices")
 	}
 	prefix := `{"cik":123,"facts":{"us-gaap":{}}}`
-	if _, err := Company(io.MultiReader(strings.NewReader(prefix), strings.NewReader(strings.Repeat(" ", maxIssuer))),
-		stock, priceDay, nil); err == nil {
+	if err := Company(io.MultiReader(strings.NewReader(prefix), strings.NewReader(strings.Repeat(" ", maxIssuer))),
+		priceDay, l); err == nil {
 		t.Fatal("accepted oversized record")
 	}
 }
@@ -428,7 +486,8 @@ func TestUnsupportedFacts(t *testing.T) {
 		t.Fatal(s)
 	}
 	data := `{"cik":123,"facts":{"us-gaap":{"Assets":{"units":{"GBP":[]}}}}}`
-	got, err := Company(strings.NewReader(data), stock, priceDay, nil)
+	got := stock
+	err := Company(strings.NewReader(data), priceDay, Listing{Stock: &got})
 	if err != nil || !slices.Contains(got.Warnings, "Unsupported unit for Assets") {
 		t.Fatal(got, err)
 	}
@@ -448,8 +507,8 @@ func FuzzCompanyFacts(f *testing.F) {
 	f.Add(data.json())
 	f.Add([]byte("null"))
 	f.Fuzz(func(t *testing.T, input []byte) {
-		got, err := Company(bytes.NewReader(input), stock, priceDay, []domain.Split{})
-		if err != nil {
+		got := stock
+		if err := Company(bytes.NewReader(input), priceDay, Listing{&got, []domain.Split{}}); err != nil {
 			return
 		}
 		for k, v := range got.Inputs {

@@ -135,7 +135,7 @@ func TestFetchVerifiesClassBeforeSplits(t *testing.T) {
 	doc := strings.Replace(validFacts, `"CommonStockSharesOutstanding"`, assets+`"CommonStockSharesOutstanding"`, 1)
 	cfg := fixture(t, map[string]string{
 		tickerPath: index, listPath: listings, splitPath: splits,
-		barsPath + "2026-05-15": strings.Replace(validPrices, "ONE", "OTHER", 1),
+		barsPath + "2026-05-15": `{"status":"OK","adjusted":false,"resultsCount":2,"results":[{"T":"OTHER","c":10.05},{"T":"PREF","c":7.50}]}`,
 		archives[facts]:         archive(t, name, doc, "CIK0000000003.json", strings.Replace(doc, `"cik":1`, `"cik":3`, 1)),
 	})
 	rows, err := Fetch(t.Context(), cfg, "")
@@ -154,10 +154,15 @@ func TestFetchVerifiesClassBeforeSplits(t *testing.T) {
 		if src := s.Sources["assets"]; s.Inputs["assets"] != "200" || len(src) != 1 || src[0].Accn != "balance" {
 			t.Errorf("%s lost financial facts: %+v", s.Ticker, s)
 		}
+		price := map[string]string{"OTHER": "10.05", "PREF": "7.50"}[s.Ticker]
+		if s.Price != price || slices.Contains(s.Warnings, "No verified closing price") != (price == "") {
+			t.Errorf("%s: expected price %q, got %q and warnings %v", s.Ticker, price, s.Price, s.Warnings)
+		}
 		if s.Ticker == "OTHER" {
 			src := s.Sources["shares"]
 			if s.Excluded != "" || s.Inputs["shares"] != "30" || len(src) != 2 || src[0].Value != "10" ||
-				src[1].Tag != "massive:split" || src[1].Value != "3" || src[1].End != "2026-05-13" {
+				src[1].Tag != "massive:split" || src[1].Value != "3" || src[1].End != "2026-05-13" ||
+				slices.Contains(s.Warnings, "Per-class capitalization unverified") || slices.Contains(s.Warnings, "Split history unavailable") {
 				t.Errorf("wrong adjustment for verified class: %+v", s)
 			}
 			continue
@@ -165,6 +170,7 @@ func TestFetchVerifiesClassBeforeSplits(t *testing.T) {
 		// DUP's split predates its filing and would leave a warning even
 		// if the adjusted count were discarded after normalization.
 		if s.Inputs["shares"] != "" || len(s.Sources["shares"]) != 0 ||
+			!slices.Contains(s.Warnings, "Split history unavailable") ||
 			!slices.Contains(s.Warnings, "Per-class capitalization unverified") ||
 			slices.Contains(s.Warnings, "Ambiguous split ratio or restated share basis on 2026-05-06") {
 			t.Errorf("unverified class used split evidence: %+v", s)

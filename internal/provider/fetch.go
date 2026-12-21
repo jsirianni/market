@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -146,23 +145,15 @@ func Fetch(ctx context.Context, cfg Config, ticker string) ([]domain.Stock, erro
 	}
 	cutoff := cfg.Now.In(eastern).Format(time.DateOnly)
 	err = c.readSEC(ctx, facts, only, wanted, func(id string, r io.Reader) error {
-		// One document per issuer. Distinct tickers may have different split events.
-		data, err := io.ReadAll(r)
-		if err != nil {
-			return errors.New("corrupt Company Facts member")
-		}
-		for _, i := range wanted[id] {
+		listings := make([]normalize.Listing, len(wanted[id]))
+		for j, i := range wanted[id] {
 			events := m.splitHistory(rows[i])
 			if events == nil {
 				stocks[i].Warnings = append(stocks[i].Warnings, "Per-class capitalization unverified")
 			}
-			s, err := normalize.Company(bytes.NewReader(data), stocks[i], cutoff, events)
-			if err != nil {
-				return err
-			}
-			stocks[i] = s
+			listings[j] = normalize.Listing{Stock: &stocks[i], Splits: events}
 		}
-		return nil
+		return normalize.Company(r, cutoff, listings...)
 	})
 	if err != nil {
 		return nil, err
