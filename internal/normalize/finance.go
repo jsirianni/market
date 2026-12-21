@@ -71,11 +71,14 @@ func (idx *index) populate(s *domain.Stock) {
 	}
 	idx.put(s, "earnings", e)
 	if annual.end != "" && days(annual.end, s.End) <= 280 {
+		// The latest year's ROA needs its opening balance even without prior flows.
+		opening := before(annual.start)
+		idx.put(s, "assets_0", idx.assetsAt(annual.end))
+		idx.put(s, "assets_1", idx.assetsAt(opening))
 		idx.history(s, annual, "_0")
-		prior := c.annual(before(annual.start))
-		if prior.end == before(annual.start) {
+		if prior := c.annual(opening); prior.end == opening {
 			idx.history(s, prior, "_1")
-			idx.put(s, "assets_2", idx.nonnegative(idx.get(at(before(prior.start)), "Assets"), "assets"))
+			idx.put(s, "assets_2", idx.assetsAt(before(prior.start)))
 		}
 	}
 }
@@ -196,9 +199,13 @@ func (idx *index) capital(s *domain.Stock, p period, prefix string) {
 	idx.put(s, prefix+"book", parent)
 }
 
+func (idx *index) assetsAt(end string) value {
+	return idx.nonnegative(idx.get(at(end), "Assets"), "assets")
+}
+
 func (idx *index) history(s *domain.Stock, fy period, suffix string) {
 	end := at(fy.end)
-	for key, tag := range map[string]string{"assets": "Assets", "liabilities": "Liabilities", "ca": "AssetsCurrent", "cl": "LiabilitiesCurrent"} {
+	for key, tag := range map[string]string{"liabilities": "Liabilities", "ca": "AssetsCurrent", "cl": "LiabilitiesCurrent"} {
 		idx.put(s, key+suffix, idx.nonnegative(idx.get(end, tag), key))
 	}
 	idx.put(s, "ltdebt"+suffix, idx.longDebt(end))

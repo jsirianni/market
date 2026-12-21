@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jsirianni/market/internal/config"
 	"github.com/jsirianni/market/internal/domain"
+	"github.com/jsirianni/market/internal/metrics"
 )
 
 const (
@@ -126,6 +128,54 @@ func TestCompany(t *testing.T) {
 		len(s.Sources["gross_0"]) != 2 || len(s.Sources["intangibles"]) != 1 ||
 		s.Sources["tax"][0].Value != "2.50" || s.Sources["tax"][0].FP != "FY" {
 		t.Fatalf("unexpected provenance %+v", s)
+	}
+}
+
+func TestProfitabilityWithoutPriorYearFlows(t *testing.T) {
+	policy, err := config.Resolve(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, profit, assets string
+		profitable           *bool
+	}{
+		{"profit", "10", "80", new(true)},
+		{"break even", "0", "80", new(false)},
+		{"loss", "-10", "80", new(false)},
+		{"missing assets", "10", "", nil},
+		{"zero assets", "10", "0", nil},
+		{"negative assets", "10", "-80", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixture{}
+			f.add(fy25, map[string]string{"ProfitLoss": tc.profit})
+			if tc.assets != "" {
+				f.add(at(fy24.end), map[string]string{"Assets": tc.assets})
+			}
+			s := parse(t, f, nil)
+			check(t, s, map[string]string{"profit_0": tc.profit, "profit_1": "", "assets_2": ""})
+			if tc.profitable != nil {
+				check(t, s, map[string]string{"assets_1": tc.assets})
+				src := s.Sources["assets_1"]
+				if len(src) != 1 || src[0].Tag != "us-gaap:Assets" || src[0].End != fy24.end ||
+					src[0].Accn != "SYN-"+fy24.end || src[0].Value != tc.assets {
+					t.Errorf("unexpected opening assets provenance: %+v", src)
+				}
+			}
+			got := metrics.Calculate(s, policy)
+			if !reflect.DeepEqual(got.Signals["profitable"], tc.profitable) {
+				t.Errorf("unexpected profitability for profit %s and opening assets %q", tc.profit, tc.assets)
+			}
+			for _, key := range []string{"improving_roa", "lower_leverage", "higher_liquidity", "higher_margin", "higher_turnover"} {
+				if got.Signals[key] != nil {
+					t.Errorf("%s available without a prior year", key)
+				}
+			}
+			if got.Ratios["f_score"] != nil {
+				t.Error("F-score available without a prior year")
+			}
+		})
 	}
 }
 

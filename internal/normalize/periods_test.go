@@ -27,6 +27,21 @@ func TestFiscalYearBridge(t *testing.T) {
 	check(t, parse(t, f, nil), map[string]string{"earnings": "", "cfo": "", "capex": "", "assets": "57"})
 }
 
+func TestAnnualOpeningAssetsAtInterimDate(t *testing.T) {
+	f := fixture{}
+	f.add(period{"2023-01-01", "2023-12-31"}, map[string]string{"ProfitLoss": "6"})
+	f.add(at("2023-12-31"), map[string]string{"Assets": "60"})
+	f.add(at("2024-12-28"), map[string]string{"Assets": "80"})
+	f.add(period{"2024-12-29", "2025-12-27"}, map[string]string{"ProfitLoss": "10"})
+	f.add(at("2025-12-27"), map[string]string{"Assets": "95"})
+	f.add(at("2026-03-28"), map[string]string{"Assets": "100"})
+
+	// The interim balance and noncontiguous earlier year cannot supply an annual opening.
+	s := parse(t, f, nil)
+	check(t, s, map[string]string{"assets": "100", "assets_0": "95", "assets_1": "80",
+		"assets_2": "", "profit_0": "10", "profit_1": ""})
+}
+
 func TestNegativeDerivedExpenses(t *testing.T) {
 	flowFacts := func(n string) map[string]string {
 		return map[string]string{capexTag: n, "InterestExpense": n, "DepreciationDepletionAndAmortization": n, cfoTag: n, commonTag: n}
