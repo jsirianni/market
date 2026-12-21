@@ -240,7 +240,7 @@ func Calculate(s domain.Stock, p config.Policy) Values {
 				code = "missing_" + key
 				break
 			}
-			if positiveInput[key] && !Positive(in[key]) {
+			if !Positive(in[key]) && requiresPositive(k, key) {
 				code = "nonpositive_" + key
 				break
 			}
@@ -277,7 +277,23 @@ var dependencies = map[string][]string{
 	"interest_coverage": {"interest", "profit", "tax"}, "graham_discount": {"price", "shares", "earnings", "book"},
 	"f_score": {},
 }
-var positiveInput = map[string]bool{"price": true, "shares": true, "earnings": true, "book": true, "cl": true}
+
+func requiresPositive(metric, key string) bool {
+	switch key {
+	case "price", "shares":
+		return true
+	case "earnings":
+		return metric == "pe" || metric == "graham_discount"
+	case "book":
+		// ROIC checks invested capital at each endpoint. Book alone can be negative.
+		return metric == "pb" || metric == "debt_equity" || metric == "graham_discount" ||
+			metric == "price_tangible_book" || metric == "price_ncav"
+	case "cl":
+		return metric == "current_ratio"
+	}
+	return false
+}
+
 var invalid = map[string]string{
 	"market_cap": "invalid_share_basis", "price_tangible_book": "nonpositive_tangible_book", "price_ncav": "nonpositive_ncav",
 	"ev_ebitda": "nonpositive_ebitda", "roic": "invalid_tax_or_invested_capital", "interest_coverage": "zero_interest", "f_score": "incomplete_annual_signals",

@@ -41,7 +41,9 @@ Read [the fact selection rules](DATA.md) for tag names, units, amendments, input
 
 These research thresholds are assumptions. Only enabled strategy filters decide eligibility. The reference values for other measures provide context and do not add extra mandatory conditions. A company can pass the earnings screen and fail the asset screen.
 
-EBIT equals consolidated profit plus income tax and interest. The DD&A proxy may include depletion. Invested capital is common equity plus preferred claims, minority interest and debt, less cash. Require positive capital at both ends of the trailing year. Use the average of those balances and operating income times one minus the effective tax rate. The tax rate equals tax expense divided by pretax profit. Require positive pretax profit and a rate between zero and one inclusive.
+EBIT equals consolidated profit plus income tax and interest. The DD&A proxy may include depletion.
+
+Invested capital is common equity plus preferred claims, minority interest and debt, less cash. ROIC uses the average of opening and closing invested capital for the trailing year. Both balances must be positive. Common equity can be zero or negative in this calculation, though both screens still require positive equity. After-tax operating income equals operating income times one minus the effective tax rate. The tax rate equals tax expense divided by pretax profit. Require positive pretax profit and a rate between zero and one inclusive.
 
 NCAV requires total assets to equal common book value plus liabilities and all verified senior claims. If current assets or current liabilities exceed their respective totals, both NCAV and current ratio are unavailable. The annual liquidity signal uses the same consistency checks for each fiscal year. See [Graham's formula](https://corporatefinanceinstitute.com/assets/The-Complete-Guide-to-Trading.pdf#page=63) and [the NCAV study](https://www.ivey.uwo.ca/media/3775553/testing_benjamin_grahams_net_current_asset_value_strategy_in_london.pdf).
 
