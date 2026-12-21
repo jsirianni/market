@@ -49,7 +49,7 @@ func TestCLI(t *testing.T) {
 		"screen": checkScreen, "lookup": checkLookup, "demo": checkDemo,
 		"failures": checkFailures, "recovery": checkRecovery, "unusable": checkUnusable,
 		"interrupt": checkInterrupt, "ambiguity": checkAmbiguity, "loss": checkLoss,
-		"tickerCase": checkTickerCase,
+		"tickerCase": checkTickerCase, "ranking": checkRanking,
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := harness{exe, t.TempDir(), t.TempDir(), clock, mockProviders(t)}
@@ -191,6 +191,30 @@ func checkScreen(t *testing.T, h harness) {
 	}
 	h.assertRequests(t)
 	checkCache(t, h.cache)
+}
+
+func checkRanking(t *testing.T, h harness) {
+	t.Helper()
+	// Equalize market caps and P/E. BRAV yields 16%, ALFA 8% and CHAR lacks CapEx.
+	equalPrices := strings.Replace(bars, `"c":16`, `"c":10`, 1)
+	h.set(closeDate, response{code: 200, body: []byte(equalPrices)})
+	earnings := h.json(t, 0, "screen", "--min-fcf-yield", "off")
+	h.assertRequests(t, tickers, holiday, closeDate, listings, splits, issuers, facts)
+	if len(earnings.Results) != 3 || earnings.Results[0].Stock.Ticker != "BRAV" ||
+		earnings.Results[1].Stock.Ticker != "ALFA" || earnings.Results[2].Stock.Ticker != "CHAR" {
+		t.Fatalf("wrong yield order: %+v", earnings.Results)
+	}
+
+	// A loss moves ALFA behind both profitable asset matches.
+	h.set(facts, response{code: 200, body: archive(t, [][]byte{
+		financials(t, 1, false, true), financials(t, 2, false), financials(t, 3, false),
+	})})
+	assets := h.json(t, 0, "screen", "--strategy", "assets", "--refresh")
+	h.assertRequests(t, tickers, holiday, closeDate, listings, splits, issuers, facts)
+	if len(assets.Results) != 3 || assets.Results[0].Stock.Ticker != "BRAV" ||
+		assets.Results[1].Stock.Ticker != "CHAR" || assets.Results[2].Stock.Ticker != "ALFA" {
+		t.Fatalf("wrong asset order: %+v", assets.Results)
+	}
 }
 
 func checkCache(t *testing.T, dir string) {
