@@ -260,6 +260,10 @@ func TestUnavailable(t *testing.T) {
 		{"cash", "300", "ev_ebitda", "invalid_enterprise_value"},
 		{"capex", "", "fcf_yield", "missing_capex"},
 		{"earnings", "-1", "pe", "nonpositive_earnings"},
+		{"book", "-1", "roic", "invalid_tax_or_invested_capital"},
+		{"open_book", "-1", "roic", "invalid_tax_or_invested_capital"},
+		{"cash", "156", "roic", "invalid_tax_or_invested_capital"},
+		{"open_cash", "156", "roic", "invalid_tax_or_invested_capital"},
 	} {
 		s := sample()
 		s.Inputs[tc.k] = tc.v

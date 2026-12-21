@@ -197,6 +197,33 @@ func TestCompanySelectsOneIssuer(t *testing.T) {
 	}
 }
 
+func TestROICWithNegativeBook(t *testing.T) {
+	p := policy(t, nil)
+	s := demo.Stocks()[0]
+	s.Inputs["book"] = "-1000000"
+	s.Inputs["cash"] = "0"
+	s.Inputs["liabilities"] = "211000000"
+	delete(s.Inputs, "debt")
+	if m := Evaluate(s, p).Metrics["roic"]; m.State != Unknown || m.Value != nil || m.Code != "missing_debt" || m.Reason != "missing debt" {
+		t.Errorf("ROIC without debt: %+v", m)
+	}
+
+	// Opening and closing invested capital are 120 and 25 million. NOPAT is 12 million.
+	s.Inputs["debt"] = "26000000"
+	r := Evaluate(s, p)
+	if m := r.Metrics["roic"]; m.State != Pass || m.Value == nil || m.Value.String() != "0.1655172414" || m.Code != "" {
+		t.Errorf("ROIC with debt: %+v", m)
+	}
+	for _, key := range []string{"pb", "debt_equity", "graham_discount"} {
+		if m := r.Metrics[key]; m.State != Unknown || m.Code != "nonpositive_book" {
+			t.Errorf("%s with negative book: %+v", key, m)
+		}
+	}
+	if r.Metrics["book"].State != Fail || r.Status != Rejected {
+		t.Errorf("negative book must reject the stock: %s, %+v", r.Status, r.Metrics["book"])
+	}
+}
+
 func TestReasonsAndConflicts(t *testing.T) {
 	p := policy(t, nil)
 	ss := demo.Stocks()
