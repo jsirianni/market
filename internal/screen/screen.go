@@ -3,7 +3,6 @@ package screen
 
 import (
 	"cmp"
-	"encoding/json"
 	"math/big"
 	"slices"
 	"strings"
@@ -25,13 +24,30 @@ const (
 	Disabled     = "disabled"
 )
 
+// Value retains the calculated ratio until a report chooses its precision.
+type Value big.Rat
+
+// Rat returns the underlying ratio, or nil for an unavailable metric.
+// Callers must not modify it.
+func (v *Value) Rat() metrics.Num { return (*big.Rat)(v) }
+
+// MarshalJSON emits a decimal number at the precision of schema 1.
+func (v *Value) MarshalJSON() ([]byte, error) {
+	return []byte(v.Rat().FloatString(10)), nil
+}
+
+// UnmarshalJSON reads the reported number without a float conversion.
+func (v *Value) UnmarshalJSON(data []byte) error {
+	return v.Rat().UnmarshalText(data)
+}
+
 // Metric presents one comparison, preserving a missing value as JSON null.
 type Metric struct {
-	Value  *json.Number `json:"value"`
-	Rule   string       `json:"rule"`
-	State  string       `json:"state"`
-	Reason string       `json:"reason,omitempty"`
-	Code   string       `json:"reason_code,omitempty"`
+	Value  *Value `json:"value"`
+	Rule   string `json:"rule"`
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+	Code   string `json:"reason_code,omitempty"`
 }
 
 // Result carries the decision, its evidence and private exact ordering keys.
@@ -61,11 +77,7 @@ type Counts struct {
 var Order = []string{"market_cap", "book", "earnings", "pe", "pb", "price_tangible_book", "price_ncav", "fcf_yield", "ev_ebitda", "debt_equity", "current_ratio", "roic", "interest_coverage", "graham_discount", "f_score"}
 
 func test(n metrics.Num, rule string, lower bool, reason string) Metric {
-	m := Metric{Rule: rule}
-	if n != nil {
-		v := json.Number(n.FloatString(10))
-		m.Value = &v
-	}
+	m := Metric{Value: (*Value)(n), Rule: rule}
 	switch {
 	case rule == "off":
 		m.State = Disabled
