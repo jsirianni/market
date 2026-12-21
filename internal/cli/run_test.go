@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,6 +131,12 @@ func TestRun(t *testing.T) {
 	fetchErr = errors.New("outage")
 	check("screen", 4)
 	check("refresh", 4)
+	// A provider timeout can still use stale data while the caller is active.
+	fetchErr = context.DeadlineExceeded
+	parseRun(check("screen --format json", 4))
+	if len(r.Results) == 0 || len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], fetchErr.Error()) {
+		t.Fatal("provider timeout lost fallback or warning", r)
+	}
 	fetchErr = provider.ErrUnknown
 	check("company FAKE", 3)
 	fetchErr = provider.ErrAuth
@@ -175,7 +182,7 @@ func TestRun(t *testing.T) {
 	}
 	a.clear = func(*cache.Store) error { return io.ErrClosedPipe }
 	check("cache clear", 1)
-	a.save = func(*cache.Store, cache.Run) (string, error) { return "", io.ErrClosedPipe }
+	a.save = func(*cache.Store, context.Context, cache.Run) (string, error) { return "", io.ErrClosedPipe }
 	check("screen", 1)
 	a.marshal = func(any) ([]byte, error) { return nil, io.ErrClosedPipe }
 	check("screen --demo --format json", 1)
@@ -202,6 +209,88 @@ func TestRun(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", "")
 	t.Setenv("HOME", "")
 	check("cache status", 1)
+}
+
+func TestInterruptedScreen(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	a := defaultApp()
+	a.get = func(key string) string {
+		if key == "MARKET_CACHE_DIR" {
+			return dir
+		}
+		return ""
+	}
+	a.clock = func() time.Time { return time.Date(2026, 5, 16, 15, 0, 0, 0, time.UTC) }
+	a.fetch = func(context.Context, provider.Config, string) ([]domain.Stock, error) {
+		return demo.Stocks(), nil
+	}
+	var out, stderr bytes.Buffer
+	if code := a.run(t.Context(), []string{"screen", "--format", "json"}, &out, &stderr); code != 0 {
+		t.Fatal(code, &stderr)
+	}
+	var first report.Report
+	if err := json.Unmarshal(out.Bytes(), &first); err != nil || first.RunID == "" {
+		t.Fatal(err, &out)
+	}
+	root := os.DirFS(filepath.Join(dir, "live-v1"))
+	check := func(ctx context.Context, args ...string) {
+		t.Helper()
+		out.Reset()
+		stderr.Reset()
+		// A different policy would produce a distinct run even on the same snapshot.
+		code := a.run(ctx, append([]string{"screen", "--max-pe", "14"}, args...), &out, &stderr)
+		if code != 130 || out.Len() != 0 || stderr.String() != "interrupted\n" {
+			t.Fatalf("exit %d, stdout %q, stderr %q", code, &out, &stderr)
+		}
+		if _, err := fs.Stat(root, "refresh.lock"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal("refresh lock left behind", err)
+		}
+		if runs, err := fs.Glob(root, "run-*.json"); err != nil || len(runs) != 1 || runs[0] != "run-"+first.RunID+".json" {
+			t.Fatal("interruption changed saved runs", runs, err)
+		}
+	}
+	refresh, cancelRefresh := context.WithCancel(t.Context())
+	defer cancelRefresh()
+	a.fetch = func(ctx context.Context, _ provider.Config, _ string) ([]domain.Stock, error) {
+		cancelRefresh()
+		return nil, ctx.Err()
+	}
+	a.walk = func(*cache.Store, context.Context, cache.Snapshot, func(domain.Stock)) error {
+		t.Fatal("selected a fallback after cancellation")
+		return nil
+	}
+	check(refresh, "--refresh")
+
+	warm, cancelWarm := context.WithCancel(t.Context())
+	defer cancelWarm()
+	visited := 0
+	a.walk = func(s *cache.Store, ctx context.Context, snap cache.Snapshot, visit func(domain.Stock)) error {
+		err := s.Walk(ctx, snap, func(row domain.Stock) {
+			visit(row)
+			visited++
+			cancelWarm()
+		})
+		if !errors.Is(err, context.Canceled) || visited != 1 || snap.Count <= visited {
+			t.Fatalf("visited %d of %d records, got %v", visited, snap.Count, err)
+		}
+		return err
+	}
+	check(warm)
+
+	completed, cancelCompleted := context.WithCancel(t.Context())
+	defer cancelCompleted()
+	a.walk = func(s *cache.Store, ctx context.Context, snap cache.Snapshot, visit func(domain.Stock)) error {
+		err := s.Walk(ctx, snap, visit)
+		cancelCompleted()
+		return err
+	}
+	a.save = func(*cache.Store, context.Context, cache.Run) (string, error) {
+		t.Fatal("started saving a run after cancellation")
+		return "", nil
+	}
+	check(completed)
 }
 
 func TestCompanyRefresh(t *testing.T) {
@@ -245,7 +334,7 @@ func TestCompanyRefresh(t *testing.T) {
 		r.Results[0].Stock.Ticker != "SYNB" || len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], outage.Error()) {
 		t.Fatal(err, &out)
 	}
-	a.save = func(*cache.Store, cache.Run) (string, error) {
+	a.save = func(*cache.Store, context.Context, cache.Run) (string, error) {
 		t.Error("saved a run for an unanswered lookup")
 		return "", nil
 	}

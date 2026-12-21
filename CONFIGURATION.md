@@ -55,6 +55,8 @@ The default cache root is `market` under `os.UserCacheDir()`, typically `%LOCALA
 
 Each snapshot is a checksummed stream of normalized issuer records. A small per-scope manifest points to the current snapshot. A saved run records its snapshot and policy. A failed refresh leaves the previous records available. Warm reads verify the entire stream. Use `--refresh` if corruption is detected.
 
+Press Ctrl+C during a fetch or a cached scan to stop the query. The command releases its refresh lock, prints `interrupted` to stderr and exits 130 without returning partial results or saving a run. An interrupted fetch skips fallback to the previous snapshot.
+
 If a company refresh fails during a provider outage, the command reports the failure and exits 4. It returns a matching row from the previous snapshot with a warning when available. If that snapshot has no usable row for the ticker, the command prints no result and saves no run. A provider response confirming an unknown or ambiguous ticker exits 3 even if a previous snapshot contains a match.
 
 `market cache status` describes the current full snapshot. `market cache clear` removes the CLI's cached snapshots, run records and temporary downloads for the active namespace. This ends replay of those runs. A refresh or clear holds an exclusive directory lock. After a process crash, confirm that no command is active before removing a stranded `refresh.lock` directory from that namespace.

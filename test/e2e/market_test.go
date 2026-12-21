@@ -259,18 +259,30 @@ func checkInterrupt(t *testing.T, h harness) {
 	if runtime.GOOS == "windows" {
 		t.Skip("os.Process.Signal(os.Interrupt) requires Unix")
 	}
+	interruptScreen(t, h, "screen")
+	first := h.json(t, 0, "screen")
+	interruptScreen(t, h, "screen", "--refresh", "--max-pe", "14")
+	runs, err := fs.Glob(os.DirFS(h.cache), "fixture-v1/run-*.json")
+	if err != nil || len(runs) != 1 || runs[0] != "fixture-v1/run-"+first.Run+".json" {
+		t.Fatal("interruption changed saved runs", runs, err)
+	}
+	h.run(t, 0, "cache", "clear") // Interrupted refresh must release its lock.
+}
+
+func interruptScreen(t *testing.T, h harness, args ...string) {
+	t.Helper()
 	started := make(chan struct{}, 1)
 	blocked := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		started <- struct{}{}
 		<-r.Context().Done()
 	}))
 	defer blocked.Close()
-	h.sec = blocked.URL
+	h.providers = &providers{sec: blocked.URL, massive: h.massive}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	cmd := h.command(ctx, "screen")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	cmd := h.command(ctx, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -285,10 +297,9 @@ func checkInterrupt(t *testing.T, h harness) {
 		_ = cmd.Wait()
 		t.Fatal("child did not reach SEC request")
 	}
-	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 130 || !strings.Contains(stderr.String(), "interrupted") {
-		t.Fatalf("wrong interrupt response: %v, %s", err, &stderr)
+	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 130 || stdout.Len() != 0 || stderr.String() != "interrupted\n" {
+		t.Fatalf("wrong interrupt response: %v, stdout %q, stderr %q", err, &stdout, &stderr)
 	}
-	h.run(t, 0, "cache", "clear") // Interrupted refresh must release its lock.
 }
 
 func checkUnusable(t *testing.T, h harness) {
