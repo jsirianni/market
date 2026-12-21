@@ -56,6 +56,16 @@ go test -count=1 -v ./internal/tools/covercheck
 
 The unit tests deliberately remove blocks and packages, alter weights, inject zero counts and present malformed records. The entry point tests replace process termination in memory and restore the hook after each test. Subprocess tests independently check the actual exit statuses. Statement coverage alone cannot establish branch correctness.
 
+## Company Facts benchmark
+
+Compare one and eight listings for the same synthetic issuer.
+
+```bash
+go test -run '^$' -bench '^BenchmarkCompanyListings$' -benchmem -benchtime=20x -count=3 ./internal/normalize
+```
+
+Each operation normalizes one document with a balance, an outstanding share count and 24,000 observations of an unmapped concept. Only the first listing has a verified split history. Compare time and cumulative allocations per issuer. The benchmark excludes HTTP and ZIP decompression and does not measure peak memory.
+
 ## Offline process tests
 
 `scripts/e2e.sh` starts a private network namespace and enables only loopback. It first tries a user namespace. On restricted Linux hosts it requests noninteractive sudo for namespace setup and returns to the caller's user and group before invoking Go. If neither works, the gate fails. Running the portable `go test` command directly exercises loopback fixtures without operating system network isolation.

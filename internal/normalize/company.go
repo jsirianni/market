@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"math/big"
 	"slices"
 	"strconv"
@@ -87,21 +88,65 @@ type index struct {
 	end   string
 }
 
-// Company accepts one issuer and the split history for that security alone.
-// A nil history is unverified. An empty, non-nil history confirms no splits.
-func Company(r io.Reader, s domain.Stock, cutoff string, splits []domain.Split) (domain.Stock, error) {
+// Listing pairs a stock with its own split history. A nil history is
+// unverified. An empty, non-nil history confirms no splits.
+type Listing struct {
+	Stock  *domain.Stock
+	Splits []domain.Split
+}
+
+// Company normalizes one document into all of the issuer's listings in place.
+func Company(r io.Reader, cutoff string, listings ...Listing) error {
+	if len(listings) == 0 {
+		return errors.New("no listings for Company Facts")
+	}
+	base := listings[len(listings)-1].Stock
+	for _, l := range listings {
+		if base == nil || l.Stock == nil || l.Stock.CIK != base.CIK || l.Stock.PriceDate != base.PriceDate {
+			return errors.New("inconsistent Company Facts listings")
+		}
+	}
+	idx, err := readCompany(r, base, cutoff)
+	if err != nil {
+		return err
+	}
+	// Keep the issuer's financials unchanged until the final listing can
+	// take ownership. A single listing needs no copies of the financials.
+	for _, l := range listings {
+		s := l.Stock
+		local := *idx
+		if s != base {
+			s.End = base.End
+			s.Inputs = maps.Clone(base.Inputs)
+			s.Sources = make(map[string][]domain.Fact, len(base.Sources))
+			for key, facts := range base.Sources {
+				s.Sources[key] = slices.Clone(facts)
+			}
+			local.notes = maps.Clone(idx.notes)
+		}
+		local.put(s, "shares", local.shares(s.PriceDate, l.Splits))
+		s.Warnings = slices.Clone(s.Warnings)
+		for note := range local.notes {
+			s.Warnings = append(s.Warnings, note)
+		}
+		slices.Sort(s.Warnings)
+	}
+	return nil
+}
+
+func readCompany(r io.Reader, s *domain.Stock, cutoff string) (*index, error) {
 	if !validDate(cutoff) || !validDate(s.PriceDate) || cutoff < s.PriceDate {
-		return s, errors.New("invalid Company Facts cutoff or price date")
+		return nil, errors.New("invalid Company Facts cutoff or price date")
 	}
 	var doc document
 	limited := &io.LimitedReader{R: r, N: maxIssuer + 1}
 	dec := json.NewDecoder(limited)
 	if dec.Decode(&doc) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || limited.N == 0 || len(doc.Facts) == 0 {
-		return s, errors.New("invalid or oversized Company Facts document")
+		return nil, errors.New("invalid or oversized Company Facts document")
 	}
 	cik, err := strconv.ParseUint(doc.CIK.String(), 10, 64)
 	if err != nil || cik == 0 || strconv.FormatUint(cik, 10) != strings.TrimLeft(s.CIK, "0") {
-		return s, errors.New("Company Facts CIK mismatch")
+		return nil, errors.New("Company Facts CIK mismatch")
 	}
 	idx := index{rows: make(map[period]map[string]entry), notes: make(map[string]bool)}
 	for _, spec := range registry {
@@ -120,12 +165,12 @@ func Company(r io.Reader, s domain.Stock, cutoff string, splits []domain.Split) 
 		}
 		conceptRows := json.NewDecoder(bytes.NewReader(raw))
 		if token, _ := conceptRows.Token(); token != json.Delim('[') {
-			return s, errors.New("malformed Company Facts concept " + spec.tag)
+			return nil, errors.New("malformed Company Facts concept " + spec.tag)
 		}
 		for count := 0; conceptRows.More(); count++ {
 			var x row
 			if count >= 5000 || conceptRows.Decode(&x) != nil {
-				return s, errors.New("invalid or oversized Company Facts series " + spec.tag)
+				return nil, errors.New("invalid or oversized Company Facts series " + spec.tag)
 			}
 			idx.add(spec, ns, x, s.PriceDate, cutoff)
 		}
@@ -136,14 +181,9 @@ func Company(r io.Reader, s domain.Stock, cutoff string, splits []domain.Split) 
 	if idx.end == "" {
 		idx.notes["No eligible reporting period"] = true
 	} else {
-		idx.populate(&s)
+		idx.populate(s)
 	}
-	idx.put(&s, "shares", idx.shares(s.PriceDate, splits))
-	for note := range idx.notes {
-		s.Warnings = append(s.Warnings, note)
-	}
-	slices.Sort(s.Warnings)
-	return s, nil
+	return &idx, nil
 }
 
 func validDate(s string) bool {

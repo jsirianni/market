@@ -8,6 +8,8 @@ The [SEC Company Facts API](https://www.sec.gov/search-filings/edgar-application
 
 The normalizer checks the issuer's CIK, limits each document to 32 MiB and reads at most 5,000 records for each supported concept and unit. It keeps at most four years of relevant observations plus leap days. A malformed document, a mismatched CIK or a series that exceeds a limit fails the import.
 
+A bulk import decodes each matching Company Facts member once and derives the issuer's financials for all its listings. Each listing keeps its own price, share adjustments, sources and warnings. The importer releases the issuer's fact index before processing the next member.
+
 The sources of an input retain its qualified tag, raw number, unit, start when applicable, end, filing date, form, accession and supplied fiscal labels. The enclosing record identifies the issuer and price date. A derived input can have multiple sources. Calculations use exact fractions before rounding for display.
 
 ## Periods and corrections
