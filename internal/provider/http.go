@@ -36,6 +36,8 @@ var (
 	// ErrStorage identifies local staging failures that must not trigger a retry.
 	ErrStorage = errors.New("local SEC archive storage failure")
 	contact    = regexp.MustCompile(`^[ -~]+ [^ @]+@[^ @]+\.[^ @]+$`)
+	strongTag  = regexp.MustCompile(`^"[^"\x00-\x20\x7f]*"$`)
+	byteRange  = regexp.MustCompile(`(?i)^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
 )
 
 // Preserve the underlying cause for errors.Is without printing paths or credentials.
@@ -136,30 +138,69 @@ func retryDelay(attempt int, header string) time.Duration {
 }
 
 type download struct {
-	file *os.File
-	buf  bytes.Buffer
-	n    int64
-	etag string
+	file  *os.File
+	buf   bytes.Buffer
+	n     int64
+	total int64 // Complete object length, or -1 until the server supplies it.
+	etag  string
+}
+
+// A response to an open-ended range may cover only part of the remaining bytes.
+func (d *download) partialLength(r *http.Response) (int64, error) {
+	bad := errors.New("unsafe partial response")
+	m := byteRange.FindStringSubmatch(r.Header.Get("Content-Range"))
+	if d.n == 0 || d.etag == "" || len(r.Header.Values("ETag")) != 1 || r.Header.Get("ETag") != d.etag ||
+		len(r.Header.Values("Content-Range")) != 1 || m == nil {
+		return 0, bad
+	}
+	start, startErr := strconv.ParseInt(m[1], 10, 64)
+	end, endErr := strconv.ParseInt(m[2], 10, 64)
+	total, totalErr := strconv.ParseInt(m[3], 10, 64)
+	if startErr != nil || endErr != nil || totalErr != nil || start != d.n || end < start || end >= total ||
+		d.total >= 0 && total != d.total {
+		return 0, bad
+	}
+	length := end - start + 1
+	if r.ContentLength >= 0 && r.ContentLength != length {
+		return 0, bad
+	}
+	d.total = total
+	return length, nil
 }
 
 func (d *download) receive(r *http.Response, limit int64) error {
+	length := r.ContentLength
 	if r.StatusCode == http.StatusPartialContent {
-		prefix := fmt.Sprintf("bytes %d-", d.n)
-		if d.etag == "" || d.etag != r.Header.Get("ETag") || !strings.HasPrefix(r.Header.Get("Content-Range"), prefix) {
-			return errors.New("unsafe partial response")
+		var err error
+		length, err = d.partialLength(r)
+		if err != nil {
+			return err
 		}
 	} else {
-		d.n, d.etag = 0, ""
+		if d.file != nil && d.n > 0 {
+			if err := d.file.Truncate(0); err != nil {
+				return &storageError{"truncate", err}
+			}
+		}
+		d.n, d.total, d.etag = 0, length, ""
 		d.buf.Reset()
-		if tag := r.Header.Get("ETag"); d.file != nil && r.Header.Get("Accept-Ranges") == "bytes" && strings.HasPrefix(tag, "\"") && strings.HasSuffix(tag, "\"") {
+		if tag := r.Header.Get("ETag"); d.file != nil && r.Header.Get("Accept-Ranges") == "bytes" &&
+			len(r.Header.Values("ETag")) == 1 && strongTag.MatchString(tag) {
 			d.etag = tag
 		}
+	}
+	if d.total > limit {
+		return errors.New("provider response too large")
 	}
 	var out io.Writer = &d.buf
 	if d.file != nil {
 		out = stageWriter{io.NewOffsetWriter(d.file, d.n)}
 	}
-	n, err := io.Copy(out, io.LimitReader(r.Body, limit-d.n+1))
+	maxBytes := limit - d.n
+	if length >= 0 {
+		maxBytes = length
+	}
+	n, err := io.Copy(out, io.LimitReader(r.Body, maxBytes+1))
 	d.n += n
 	if errors.Is(err, ErrStorage) {
 		return err
@@ -167,7 +208,10 @@ func (d *download) receive(r *http.Response, limit int64) error {
 	if d.n > limit {
 		return errors.New("provider response too large")
 	}
-	if err != nil {
+	if length >= 0 && (n > length || err == nil && n != length) {
+		return errors.New("provider response length mismatch")
+	}
+	if err != nil || d.n < d.total {
 		return io.ErrUnexpectedEOF
 	}
 	return nil
